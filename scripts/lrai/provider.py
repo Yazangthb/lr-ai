@@ -30,7 +30,12 @@ ANTHROPIC_PRICES = {
     "claude-fable-5-1": (10.0, 50.0, 12.5, 0.25), "claude-opus-5-5": (4.0, 20.0, 5.0, 0.20),
     "claude-sonnet-5-5": (2.0, 10.0, 2.5, 0.20), "claude-sonnet-4-6": (3.0, 15.0, 3.75, 0.30),
     "claude-haiku-5-5": (0.10, 0.50, 0.125, 0.01), "claude-haiku-4-5": (1.0, 5.0, 1.25, 0.10),
+    "claude-sonnet-4-5-20250929": (3.0, 15.0, 3.75, 0.30), "claude-opus-4-5-20251101": (5.0, 25.0, 6.25, 0.50),
+    "claude-haiku-4-5-20251001": (1.0, 5.0, 1.25, 0.10),
 }
+# Output limit per model where it is below 128K (the 4.5 generation and earlier allow 64K).
+ANTHROPIC_MAX_OUTPUT = {"claude-sonnet-4-5-20250929": 64000, "claude-opus-4-5-20251101": 64000,
+                        "claude-haiku-4-5-20251001": 64000, "claude-haiku-4-5": 64000}
 USAGE_FILE = "usage.jsonl"  # one line per API call or per applied result file, in the stage folder
 _FRONTMATTER = re.compile(r"^---\n.*?\n---\n", re.S)
 
@@ -108,8 +113,8 @@ def _chat_anthropic(base_url: str, key: str, model: str, system: str, user: str,
         msg = None
         for attempt in range(3):  # a stream can drop mid-answer; the SDK retries only before the stream starts
             try:
-                with client.messages.stream(model=model, max_tokens=128000, system=system,
-                                            messages=[{"role": "user", "content": user}], extra_body=extra) as stream:
+                with client.messages.stream(model=model, max_tokens=ANTHROPIC_MAX_OUTPUT.get(model, 128000),
+                                            system=system, messages=[{"role": "user", "content": user}], extra_body=extra) as stream:
                     msg = stream.get_final_message()
                 break
             except (anthropic.APIConnectionError, OSError, *_stream_errors()) as e:
