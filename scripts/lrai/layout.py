@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 
 from . import __url__, __version__
 from .config import taxonomy_names
+from .errors import ValidationError
 from .models import Paper
 from .report import flow_rows
 from .util import today
@@ -97,7 +98,7 @@ def select_columns(keys) -> list[Column]:
     by_key = {c.key: c for c in COLUMNS}
     unknown = [k for k in keys if k not in by_key]
     if unknown:
-        raise SystemExit(f"Unknown export column(s): {', '.join(unknown)}. Valid: {', '.join(by_key)}")
+        raise ValidationError(f"Unknown export column(s): {', '.join(unknown)}. Valid: {', '.join(by_key)}")
     return [by_key[k] for k in keys]
 
 

@@ -10,6 +10,7 @@ that will not go away (quota, missing key) or three consecutive failures.
 from __future__ import annotations
 
 from .http import HttpError
+from .context import RunContext
 from .models import Paper
 from .sources import openalex
 from .sources import semantic_scholar as s2
@@ -47,7 +48,8 @@ class _Source:
 
 
 def snowball_round(frontier: list[Paper], round_no: int, direction: str = "both", backend: str = "auto",
-                   max_refs: int | None = 200, max_cites: int | None = 50) -> tuple[list[Paper], dict]:
+                   max_refs: int | None = 200, max_cites: int | None = 50,
+                   context: RunContext | None = None) -> tuple[list[Paper], dict]:
     backward = direction in ("backward", "both")
     cites_cap = ALL_CITATIONS_CAP if max_cites is None else int(max_cites)
     forward = direction in ("forward", "both") and cites_cap > 0
@@ -64,12 +66,15 @@ def snowball_round(frontier: list[Paper], round_no: int, direction: str = "both"
         errored = False
         if oa.enabled:
             try:
-                work = openalex.resolve(p)
+                work = openalex.resolve(p, context=context) if context else openalex.resolve(p)
                 if work:
                     wid = work["id"].rstrip("/").rsplit("/", 1)[-1]
                     p.openalex_id = p.openalex_id or wid
-                    refs = _by_citations(openalex.get_works(work.get("referenced_works") or [])) if backward else []
-                    cites = openalex.cited_by(wid, cites_cap) if forward else []
+                    ids = work.get("referenced_works") or []
+                    papers = openalex.get_works(ids, context=context) if context else openalex.get_works(ids)
+                    refs = _by_citations(papers) if backward else []
+                    cites = (openalex.cited_by(wid, cites_cap, context=context) if context
+                             else openalex.cited_by(wid, cites_cap)) if forward else []
                     used.append("openalex")
                 oa.ok()
             except HttpError as e:
@@ -81,11 +86,12 @@ def snowball_round(frontier: list[Paper], round_no: int, direction: str = "both"
             try:
                 got = False
                 if need_refs:
-                    r = s2.references(p)
+                    r = s2.references(p, context=context) if context else s2.references(p)
                     if r is not None:
                         refs, got = _by_citations(r), got or bool(r)
                 if need_cites:
-                    c = s2.citations(p, cap=max(1000, cites_cap))
+                    c = (s2.citations(p, cap=max(1000, cites_cap), context=context) if context
+                         else s2.citations(p, cap=max(1000, cites_cap)))
                     if c is not None:
                         cites, got = _by_citations(c)[:cites_cap], got or bool(c)
                 if got:

@@ -6,6 +6,7 @@ import os
 import urllib.parse
 
 from .. import query as q
+from ..context import RunContext
 from ..http import HttpError, NotFound, get_json
 from ..models import Paper, norm_arxiv
 from ..util import info
@@ -24,7 +25,6 @@ KEY_STEPS = (
     "  3. Restart Claude Code and run the step again (finished API calls are cached, nothing is lost)."
 )
 _RATE_LIMIT_WORDS = ("rate limit", "budget", "quota", "credit", "api key", "too many requests")
-rate_limited = False  # set once OpenAlex refuses us for the rest of the day; the CLI then tells the user
 
 
 def api_key() -> str:
@@ -59,17 +59,16 @@ def _params(extra: dict) -> dict:
     return p
 
 
-def _get(path: str, params: dict) -> dict:
-    global rate_limited
+def _get(path: str, params: dict, context: RunContext | None = None) -> dict:
     try:
-        return get_json(BASE + path, _params(params), min_interval=MIN_INTERVAL)
+        return get_json(BASE + path, _params(params), min_interval=MIN_INTERVAL, context=context)
     except NotFound:
         raise
     except HttpError as e:
         if not _is_rate_limit(e):
             raise
-        if not rate_limited:
-            rate_limited = True
+        if context and not context.openalex_rate_limited:
+            context.openalex_rate_limited = True
             info(rate_limit_notice())
         raise HttpError(e.status, f"OpenAlex rate limit reached (see OPENALEX RATE LIMIT above): {e}",
                         persistent=True) from None
@@ -126,13 +125,13 @@ def _year_filters(year_min: int | None, year_max: int | None) -> list[str]:
     return out
 
 
-def _paged(params: dict, limit: int) -> tuple[list[dict], int | None]:
+def _paged(params: dict, limit: int, context: RunContext | None = None) -> tuple[list[dict], int | None]:
     """Cursor pagination over /works -> (works, total count)."""
     out: list[dict] = []
     total = None
     cursor = "*"
     while len(out) < limit and cursor:
-        data = _get("/works", {**params, "per-page": min(200, max(1, limit - len(out))), "cursor": cursor})
+        data = _get("/works", {**params, "per-page": min(200, max(1, limit - len(out))), "cursor": cursor}, context)
         meta = data.get("meta") or {}
         total = meta.get("count", total)
         results = data.get("results") or []
@@ -144,28 +143,28 @@ def _paged(params: dict, limit: int) -> tuple[list[dict], int | None]:
 
 
 def search(query: str, limit: int = 100, year_min: int | None = None,
-           year_max: int | None = None) -> tuple[list[Paper], int | None]:
+           year_max: int | None = None, context: RunContext | None = None) -> tuple[list[Paper], int | None]:
     """Boolean keyword search over titles and abstracts, most relevant first -> (papers, total matches)."""
     filters = [f"title_and_abstract.search:{q.to_openalex(query)}"] + _year_filters(year_min, year_max)
-    works, total = _paged({"filter": ",".join(filters), "select": SELECT}, limit)
+    works, total = _paged({"filter": ",".join(filters), "select": SELECT}, limit, context)
     return [p for p in map(to_paper, works) if p], total
 
 
 def search_relevance(query: str, limit: int = 20, year_min: int | None = None,
-                     year_max: int | None = None) -> tuple[list[Paper], int | None]:
+                     year_max: int | None = None, context: RunContext | None = None) -> tuple[list[Paper], int | None]:
     """Natural-language query (seed-search fallback) -> (papers, total matches).
     All content words must appear in the title/abstract; the plain `search=` parameter is avoided because its
     ranking favors highly cited but off-topic papers."""
-    return search(q.keywords(q.to_plain(query)), limit, year_min, year_max)
+    return search(q.keywords(q.to_plain(query)), limit, year_min, year_max, context)
 
 
-def lookup_dois(dois: list[str]) -> list[Paper]:
+def lookup_dois(dois: list[str], context: RunContext | None = None) -> list[Paper]:
     """Batch lookup by DOI (50 per request; arXiv papers via their 10.48550/arxiv.* DOIs)."""
     out: list[Paper] = []
     clean = [d for d in dict.fromkeys(d.lower() for d in dois if d)]
     for i in range(0, len(clean), 50):
         chunk = "|".join(clean[i : i + 50])
-        data = _get("/works", {"filter": "doi:" + chunk, "per-page": 50, "select": SELECT})
+        data = _get("/works", {"filter": "doi:" + chunk, "per-page": 50, "select": SELECT}, context)
         out.extend(p for p in map(to_paper, data.get("results") or []) if p)
     return out
 
@@ -177,41 +176,42 @@ def doi_of(p: Paper) -> str | None:
     return f"10.48550/arxiv.{p.arxiv_id.lower()}" if p.arxiv_id else None
 
 
-def get_work(key: str, select: str = SELECT) -> dict | None:
+def get_work(key: str, select: str = SELECT, context: RunContext | None = None) -> dict | None:
     """key: 'W123', 'doi:10.1/x'. Returns None when OpenAlex doesn't know it."""
     try:
-        return _get("/works/" + urllib.parse.quote(key, safe="/:"), {"select": select})
+        return _get("/works/" + urllib.parse.quote(key, safe="/:"), {"select": select}, context)
     except NotFound:
         return None
 
 
-def resolve(p: Paper) -> dict | None:
+def resolve(p: Paper, context: RunContext | None = None) -> dict | None:
     """Find the OpenAlex work for a paper (with its reference list)."""
     select = SELECT + ",referenced_works"
     if p.openalex_id:
-        w = get_work(p.openalex_id, select)
+        w = get_work(p.openalex_id, select, context)
         if w:
             return w
     if p.doi:
-        w = get_work("doi:" + p.doi, select)
+        w = get_work("doi:" + p.doi, select, context)
         if w:
             return w
     if p.arxiv_id:
-        return get_work("doi:10.48550/arxiv." + p.arxiv_id, select)
+        return get_work("doi:10.48550/arxiv." + p.arxiv_id, select, context)
     return None
 
 
-def get_works(ids: list[str]) -> list[Paper]:
+def get_works(ids: list[str], context: RunContext | None = None) -> list[Paper]:
     """Fetch many works by OpenAlex id (W...)."""
     short = [i.rstrip("/").rsplit("/", 1)[-1] for i in ids]
     out: list[Paper] = []
     for i in range(0, len(short), 50):
         chunk = short[i : i + 50]
-        data = _get("/works", {"filter": "openalex:" + "|".join(chunk), "per-page": 50, "select": SELECT})
+        data = _get("/works", {"filter": "openalex:" + "|".join(chunk), "per-page": 50, "select": SELECT}, context)
         out.extend(p for p in map(to_paper, data.get("results") or []) if p)
     return out
 
 
-def cited_by(openalex_id: str, limit: int = 50, sort: str = "cited_by_count:desc") -> list[Paper]:
-    works, _ = _paged({"filter": f"cites:{openalex_id}", "sort": sort, "select": SELECT}, limit)
+def cited_by(openalex_id: str, limit: int = 50, sort: str = "cited_by_count:desc",
+             context: RunContext | None = None) -> list[Paper]:
+    works, _ = _paged({"filter": f"cites:{openalex_id}", "sort": sort, "select": SELECT}, limit, context)
     return [p for p in map(to_paper, works) if p]

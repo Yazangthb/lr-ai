@@ -4,7 +4,7 @@ import os
 
 from conftest import paper
 
-from lrai import complete, http, report, resolve, screening
+from lrai import RunContext, complete, http, report, resolve, screening
 from lrai.http import HttpError
 from lrai.models import read_meta, write_jsonl
 from lrai.sources import arxiv
@@ -66,7 +66,8 @@ def test_manual_edits_survive_later_apply(make_run):
 
 
 def test_arxiv_short_page_is_retried_and_not_cached(monkeypatch, tmp_path):
-    http.set_cache_dir(str(tmp_path))
+    context = RunContext()
+    http.set_cache_dir(str(tmp_path), context)
     pages = {0: [feed(150, range(100))], 100: [feed(150, []), feed(150, range(100, 150))]}
     calls = []
 
@@ -79,7 +80,7 @@ def test_arxiv_short_page_is_retried_and_not_cached(monkeypatch, tmp_path):
 
     monkeypatch.setattr(arxiv, "request", fake_request)
     monkeypatch.setattr(arxiv.time, "sleep", lambda s: None)
-    papers, total = arxiv.search("graph", limit=150)
+    papers, total = arxiv.search("graph", limit=150, context=context)
     assert total == 150 and len(papers) == 150
     assert calls == [(0, False), (100, False), (100, True)]
 

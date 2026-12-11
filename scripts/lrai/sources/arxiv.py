@@ -6,6 +6,7 @@ import xml.etree.ElementTree as ET
 from typing import Callable
 
 from .. import query as q
+from ..context import RunContext
 from ..http import HttpError, request
 from ..models import Paper, norm_arxiv
 
@@ -62,7 +63,7 @@ def _complete_page(start: int, n: int) -> Callable[[str], bool]:
 
 
 def search(query: str, limit: int = 100, year_min: int | None = None,
-           year_max: int | None = None) -> tuple[list[Paper], int | None]:
+           year_max: int | None = None, context: RunContext | None = None) -> tuple[list[Paper], int | None]:
     """Relevance-ranked search -> (papers, total matches)."""
     search_query = q.to_arxiv(query)
     if year_min or year_max:
@@ -77,7 +78,7 @@ def search(query: str, limit: int = 100, year_min: int | None = None,
         batch: list[Paper] = []
         for attempt in range(3):  # the API occasionally returns empty, short or unreadable pages; retry those
             text = request(API, params, min_interval=MIN_INTERVAL, refresh=attempt > 0,
-                           cache_check=_complete_page(start, n))
+                           cache_check=_complete_page(start, n), context=context)
             try:
                 batch = parse_feed(text)
                 total = total_results(text) if total is None else total

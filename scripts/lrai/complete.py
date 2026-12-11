@@ -8,6 +8,7 @@ because of rate limits are retried on the next step.
 from __future__ import annotations
 
 from .http import HttpError
+from .context import RunContext
 from .models import Paper
 from .sources import openalex
 from .sources import semantic_scholar as s2
@@ -42,7 +43,7 @@ def _mark(p: Paper, source: str) -> None:
     p.extra["meta_checked"] = sorted(set(p.extra.get("meta_checked") or []) | {source})
 
 
-def complete_metadata(papers: list[Paper], force: bool = False) -> int:
+def complete_metadata(papers: list[Paper], force: bool = False, context: RunContext | None = None) -> int:
     """Look up papers missing an abstract or citation count. Returns how many records gained data.
     `force` retries sources that already answered for a paper."""
     s2_targets = [p for p in papers if _missing(p) and s2.paper_key(p) and (force or not _checked(p, "s2"))]
@@ -54,7 +55,8 @@ def complete_metadata(papers: list[Paper], force: bool = False) -> int:
     for i in range(0, len(s2_targets), 500):
         chunk = s2_targets[i : i + 500]
         try:
-            found = s2.lookup([s2.paper_key(p) for p in chunk])
+            keys = [s2.paper_key(p) for p in chunk]
+            found = s2.lookup(keys, context=context) if context else s2.lookup(keys)
         except HttpError as e:
             info(f"  Semantic Scholar lookup failed ({e}); trying OpenAlex")
             continue
@@ -64,7 +66,8 @@ def complete_metadata(papers: list[Paper], force: bool = False) -> int:
     by_doi = {openalex.doi_of(p): p for p in oa_candidates if _missing(p)}
     if by_doi:
         try:
-            for q in openalex.lookup_dois(list(by_doi)):
+            rows = openalex.lookup_dois(list(by_doi), context=context) if context else openalex.lookup_dois(list(by_doi))
+            for q in rows:
                 p = by_doi.get(openalex.doi_of(q) or "")
                 if p is not None:
                     improved += _fill(p, q)

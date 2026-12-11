@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+from .errors import ConfigurationError
 
 try:
     import yaml
@@ -113,11 +114,11 @@ def render_template(topic: str, date: str) -> str:
 
 def load(path: str) -> dict:
     if yaml is None:
-        raise SystemExit("PyYAML is missing: run `pip install -r requirements.txt` (see `lr.py doctor`).")
+        raise ConfigurationError("PyYAML is missing: run `pip install -r requirements.txt` (see `lr.py doctor`).")
     with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
     if not isinstance(data, dict):
-        raise SystemExit(f"{path}: expected a YAML mapping at the top level")
+        raise ConfigurationError(f"{path}: expected a YAML mapping at the top level")
     return _merge(DEFAULTS, data)
 
 
