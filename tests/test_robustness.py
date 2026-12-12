@@ -121,7 +121,7 @@ def test_unreadable_arxiv_page_is_retried(monkeypatch):
             '<published>2021-01-01</published><title>T</title><summary>S</summary></entry></feed>')
     pages = ["<html>busy</html>", good]
     monkeypatch.setattr(arxiv, "request", lambda *a, **k: pages.pop(0))
-    monkeypatch.setattr(arxiv.time, "sleep", lambda s: None)
+    monkeypatch.setattr(arxiv.time, "sleep", lambda s, context=None: None)
     papers, total = arxiv.search("graph", limit=5)
     assert total == 1 and papers[0].arxiv_id == "2101.00001"
 

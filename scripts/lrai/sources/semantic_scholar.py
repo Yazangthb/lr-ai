@@ -57,6 +57,7 @@ def search(query: str, limit: int = 20, year_min: int | None = None,
            year_max: int | None = None, context: RunContext | None = None) -> tuple[list[Paper], int | None]:
     """Relevance-ranked search -> (papers, total matches). Boolean syntax is flattened to plain words
     (the endpoint supports none) and hyphens are dropped (they break matching)."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     text = q.to_plain(query).replace("-", " ")
     out: list[Paper] = []
     total = None
@@ -79,6 +80,7 @@ def search_bulk(query: str, limit: int = 100, year_min: int | None = None,
                 year_max: int | None = None, context: RunContext | None = None) -> tuple[list[Paper], int | None]:
     """Boolean keyword search (bulk endpoint), most-cited first -> (papers, total matches).
     Note: the bulk endpoint cannot rank by relevance, so a capped result favors highly cited papers."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     out: list[Paper] = []
     total = None
     token = None
@@ -124,6 +126,7 @@ def _edges(key: str, kind: str, cap: int, context: RunContext | None = None) -> 
 
 def references(p: Paper, cap: int = 1000, context: RunContext | None = None) -> list[Paper] | None:
     """Papers cited by `p`, or None if Semantic Scholar doesn't know the paper."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     key = paper_key(p)
     if not key:
         return None
@@ -135,6 +138,7 @@ def references(p: Paper, cap: int = 1000, context: RunContext | None = None) -> 
 
 def citations(p: Paper, cap: int = 1000, context: RunContext | None = None) -> list[Paper] | None:
     """Papers citing `p` (unordered; callers sort), or None if unknown."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     key = paper_key(p)
     if not key:
         return None
@@ -147,6 +151,7 @@ def citations(p: Paper, cap: int = 1000, context: RunContext | None = None) -> l
 def lookup(ids: list[str], context: RunContext | None = None) -> list[Paper | None]:
     """Resolve DOIs / arXiv ids / S2 ids (e.g. 'DOI:10.1/x', 'ARXIV:2401.01234') via the batch endpoint.
     The result is aligned with `ids`; unknown ids give None."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     out: list[Paper | None] = []
     for i in range(0, len(ids), 500):
         chunk = ids[i : i + 500]
@@ -158,6 +163,7 @@ def lookup(ids: list[str], context: RunContext | None = None) -> list[Paper | No
 
 
 def match_title(title: str, context: RunContext | None = None) -> Paper | None:
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     try:
         data = get_json(f"{BASE}/paper/search/match", {"query": title, "fields": FIELDS}, **_opts(), context=context)
     except NotFound:

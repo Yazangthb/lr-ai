@@ -145,6 +145,7 @@ def _paged(params: dict, limit: int, context: RunContext | None = None) -> tuple
 def search(query: str, limit: int = 100, year_min: int | None = None,
            year_max: int | None = None, context: RunContext | None = None) -> tuple[list[Paper], int | None]:
     """Boolean keyword search over titles and abstracts, most relevant first -> (papers, total matches)."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     filters = [f"title_and_abstract.search:{q.to_openalex(query)}"] + _year_filters(year_min, year_max)
     works, total = _paged({"filter": ",".join(filters), "select": SELECT}, limit, context)
     return [p for p in map(to_paper, works) if p], total
@@ -155,11 +156,13 @@ def search_relevance(query: str, limit: int = 20, year_min: int | None = None,
     """Natural-language query (seed-search fallback) -> (papers, total matches).
     All content words must appear in the title/abstract; the plain `search=` parameter is avoided because its
     ranking favors highly cited but off-topic papers."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     return search(q.keywords(q.to_plain(query)), limit, year_min, year_max, context)
 
 
 def lookup_dois(dois: list[str], context: RunContext | None = None) -> list[Paper]:
     """Batch lookup by DOI (50 per request; arXiv papers via their 10.48550/arxiv.* DOIs)."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     out: list[Paper] = []
     clean = [d for d in dict.fromkeys(d.lower() for d in dois if d)]
     for i in range(0, len(clean), 50):
@@ -178,6 +181,7 @@ def doi_of(p: Paper) -> str | None:
 
 def get_work(key: str, select: str = SELECT, context: RunContext | None = None) -> dict | None:
     """key: 'W123', 'doi:10.1/x'. Returns None when OpenAlex doesn't know it."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     try:
         return _get("/works/" + urllib.parse.quote(key, safe="/:"), {"select": select}, context)
     except NotFound:
@@ -186,6 +190,7 @@ def get_work(key: str, select: str = SELECT, context: RunContext | None = None) 
 
 def resolve(p: Paper, context: RunContext | None = None) -> dict | None:
     """Find the OpenAlex work for a paper (with its reference list)."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     select = SELECT + ",referenced_works"
     if p.openalex_id:
         w = get_work(p.openalex_id, select, context)
@@ -202,6 +207,7 @@ def resolve(p: Paper, context: RunContext | None = None) -> dict | None:
 
 def get_works(ids: list[str], context: RunContext | None = None) -> list[Paper]:
     """Fetch many works by OpenAlex id (W...)."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     short = [i.rstrip("/").rsplit("/", 1)[-1] for i in ids]
     out: list[Paper] = []
     for i in range(0, len(short), 50):
@@ -213,5 +219,6 @@ def get_works(ids: list[str], context: RunContext | None = None) -> list[Paper]:
 
 def cited_by(openalex_id: str, limit: int = 50, sort: str = "cited_by_count:desc",
              context: RunContext | None = None) -> list[Paper]:
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     works, _ = _paged({"filter": f"cites:{openalex_id}", "sort": sort, "select": SELECT}, limit, context)
     return [p for p in map(to_paper, works) if p]

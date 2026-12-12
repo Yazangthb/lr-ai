@@ -43,3 +43,35 @@ def test_http_contexts_keep_rate_limit_and_cache_state_separate(tmp_path):
     assert first.cache_dir != second.cache_dir
     assert first.openalex_rate_limited and not second.openalex_rate_limited
     assert first.last_call != second.last_call
+
+
+def test_throttling_state_survives_between_requests_of_one_operation(monkeypatch):
+    """A library call without a context must still throttle its own requests and notify once."""
+    import io
+
+    from conftest import REAL_REQUEST
+    from lrai import http
+    from lrai.sources import openalex
+
+    sleeps, urls = [], []
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def urlopen(req, timeout=None):
+        urls.append(req.full_url)
+        return Resp(b'{"results": []}')
+
+    monkeypatch.setattr(http, "request", REAL_REQUEST)
+    monkeypatch.setattr(http.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(http.time, "sleep", sleeps.append)
+    monkeypatch.setattr(http.time, "monotonic", lambda: 100.0)  # frozen clock: no time passes between calls
+
+    openalex.lookup_dois([f"10.1/{i}" for i in range(120)])  # 3 batches, no context given
+
+    assert len(urls) == 3
+    assert len(sleeps) == 2 and all(s == pytest.approx(openalex.MIN_INTERVAL) for s in sleeps)

@@ -68,8 +68,8 @@ def build_url(url: str, params: dict | None = None) -> str:
     return url + ("&" if "?" in url else "?") + urllib.parse.urlencode(clean, doseq=True)
 
 
-def _cache_path(key: str, context: RunContext | None) -> str | None:
-    if not context or not context.cache_dir:
+def _cache_path(key: str, context: RunContext) -> str | None:
+    if not context.cache_dir:
         return None
     return os.path.join(context.cache_dir, hashlib.sha1(key.encode("utf-8")).hexdigest() + ".txt")
 
@@ -104,6 +104,7 @@ def request(
     With a cache dir set, successful responses are stored unless `cache_check(text)` rejects them (e.g. an
     empty or truncated page); `refresh=True` skips the cached copy but still stores a good response.
     """
+    context = context or RunContext()  # a bare call still gets its own state (callers should share one)
     full = build_url(url, params)
     shown = redact(full)
     method = "POST" if body is not None else "GET"
@@ -121,14 +122,11 @@ def request(
     hdrs.update(headers or {})
 
     for attempt in range(retries + 1):
-        if context:
-            context.check()
-        last_call = context.last_call if context else {}
-        wait = last_call.get(host, 0.0) + min_interval - time.monotonic()
+        context.check()
+        wait = context.last_call.get(host, 0.0) + min_interval - time.monotonic()
         if wait > 0:
             time.sleep(wait)
-        if context:
-            context.last_call[host] = time.monotonic()
+        context.last_call[host] = time.monotonic()
         req = urllib.request.Request(full, data=data, method=method, headers=hdrs)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:

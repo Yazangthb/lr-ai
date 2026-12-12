@@ -65,6 +65,7 @@ def _complete_page(start: int, n: int) -> Callable[[str], bool]:
 def search(query: str, limit: int = 100, year_min: int | None = None,
            year_max: int | None = None, context: RunContext | None = None) -> tuple[list[Paper], int | None]:
     """Relevance-ranked search -> (papers, total matches)."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     search_query = q.to_arxiv(query)
     if year_min or year_max:
         search_query = f"({search_query}) AND submittedDate:[{year_min or 1991}01010000 TO {year_max or 2100}12312359]"
