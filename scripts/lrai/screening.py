@@ -127,6 +127,70 @@ def _state_path(run, stage: str) -> str:
     return os.path.join(run.file(stage), "applied.json")
 
 
+def index_papers(papers: list[Paper]) -> dict[str, Paper]:
+    """Papers by id; results may name a paper by an id it had before a later merge (e.g. arxiv:… -> doi:…)."""
+    by_id = {p.id: p for p in papers}
+    for p in papers:
+        for key in p.dedup_keys():
+            if not key.startswith("title:"):
+                by_id.setdefault(key, p)
+    return by_id
+
+
+def apply_records(papers: list[Paper], stage: str, records: list, firsts: list[str], report: dict,
+                  by_id: dict[str, Paper] | None = None) -> set[str]:
+    """Apply parsed result rows to `papers`, adding counts/problems to `report`; returns the ids that got a result."""
+    by_id = by_id if by_id is not None else index_papers(papers)
+    got: set[str] = set()
+    for r in records:
+        pid = r.get("id") if isinstance(r, dict) else None
+        p = by_id.get(pid)
+        if p is None:
+            report["unknown_ids"].append(pid)
+            continue
+        if _apply_one(p, r, stage, firsts, report["problems"]):
+            got.add(p.id)
+            report["applied"] += 1
+    return got
+
+
+def read_results(run, stage: str, replay_all: bool = False) -> dict:
+    """Read the new or changed *.result.jsonl files of a stage without applying them.
+
+    Returns {"state", "files", "bad_lines", "batches": {batch file: {"wanted": [ids], "records": [rows]}}}.
+    Result files already applied are skipped (tracked in <stage>/applied.json by size and mtime).
+    """
+    folder = run.file(stage)
+    state: dict = {}
+    if not replay_all and os.path.exists(_state_path(run, stage)):
+        with open(_state_path(run, stage), encoding="utf-8") as f:
+            state = json.load(f)
+    out: dict = {"files": 0, "bad_lines": [], "state": dict(state), "batches": {}}
+    for batch in _batch_files(folder):
+        result_path = batch[: -len(".jsonl")] + ".result.jsonl"
+        with open(batch, encoding="utf-8-sig") as f:
+            wanted = [json.loads(line)["id"] for line in f if line.strip() and '"_meta"' not in line[:12]]
+        records: list = []
+        name = os.path.basename(result_path)
+        if os.path.exists(result_path):
+            st = os.stat(result_path)
+            signature = [st.st_size, st.st_mtime_ns]
+            if state.get(name) != signature:
+                out["files"] += 1
+                out["state"][name] = signature
+                with open(result_path, encoding="utf-8-sig") as f:  # tolerate a BOM (Notepad, PowerShell)
+                    for n, line in enumerate(f, 1):
+                        line = line.strip().rstrip(",")
+                        if not line or line in ("[", "]"):
+                            continue
+                        try:
+                            records.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            out["bad_lines"].append(f"{name}:{n}")
+        out["batches"][os.path.basename(batch)] = {"wanted": wanted, "records": records}
+    return out
+
+
 def apply_results(run, stage: str, papers: list[Paper], replay_all: bool = False) -> dict:
     """Merge new or changed *.result.jsonl files of a stage into `papers` (later batches win).
 
@@ -134,53 +198,16 @@ def apply_results(run, stage: str, papers: list[Paper], replay_all: bool = False
     old result never overwrites a later decision; `replay_all` re-applies everything. Call save_state()
     with report["state"] after the papers are saved.
     """
-    folder = run.file(stage)
-    by_id = {p.id: p for p in papers}
-    # results may name a paper by an id it had before a later merge (e.g. arxiv:… -> doi:…)
-    for p in papers:
-        for key in p.dedup_keys():
-            if not key.startswith("title:"):
-                by_id.setdefault(key, p)
+    read = read_results(run, stage, replay_all)
+    by_id = index_papers(papers)
     firsts, _ = taxonomy_names(run.config)
-    state: dict = {}
-    if not replay_all and os.path.exists(_state_path(run, stage)):
-        with open(_state_path(run, stage), encoding="utf-8") as f:
-            state = json.load(f)
-    report = {"applied": 0, "files": 0, "unknown_ids": [], "problems": [], "missing": {}, "bad_lines": [],
-              "state": dict(state)}
-    for batch in _batch_files(folder):
-        result_path = batch[: -len(".jsonl")] + ".result.jsonl"
-        with open(batch, encoding="utf-8-sig") as f:
-            wanted = [json.loads(line)["id"] for line in f if line.strip() and '"_meta"' not in line[:12]]
-        got = set()
-        name = os.path.basename(result_path)
-        if os.path.exists(result_path):
-            st = os.stat(result_path)
-            signature = [st.st_size, st.st_mtime_ns]
-            if state.get(name) != signature:
-                report["files"] += 1
-                report["state"][name] = signature
-                with open(result_path, encoding="utf-8-sig") as f:  # tolerate a BOM (Notepad, PowerShell)
-                    for n, line in enumerate(f, 1):
-                        line = line.strip().rstrip(",")
-                        if not line or line in ("[", "]"):
-                            continue
-                        try:
-                            r = json.loads(line)
-                        except json.JSONDecodeError:
-                            report["bad_lines"].append(f"{name}:{n}")
-                            continue
-                        pid = r.get("id") if isinstance(r, dict) else None
-                        p = by_id.get(pid)
-                        if p is None:
-                            report["unknown_ids"].append(pid)
-                            continue
-                        if _apply_one(p, r, stage, firsts, report["problems"]):
-                            got.add(p.id)
-                            report["applied"] += 1
-        missing = [i for i in wanted if i in by_id and by_id[i].id not in got and _still_pending(by_id[i], stage)]
+    report = {"applied": 0, "files": read["files"], "unknown_ids": [], "problems": [], "missing": {},
+              "bad_lines": read["bad_lines"], "state": read["state"]}
+    for batch, data in read["batches"].items():
+        got = apply_records(papers, stage, data["records"], firsts, report, by_id)
+        missing = [i for i in data["wanted"] if i in by_id and by_id[i].id not in got and _still_pending(by_id[i], stage)]
         if missing:
-            report["missing"][os.path.basename(batch)] = missing
+            report["missing"][batch] = missing
     return report
 
 
