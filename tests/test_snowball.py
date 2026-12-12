@@ -74,6 +74,19 @@ def test_null_max_citations_means_all_not_none(monkeypatch, no_s2):
     assert seen["limit"] == snowball.ALL_CITATIONS_CAP and stats["citations"] == 3
 
 
+def test_forward_only_does_not_fetch_references(monkeypatch, no_s2):
+    monkeypatch.setattr(snowball.openalex, "resolve",
+                        lambda p, context=None: {"id": "W1", "referenced_works": ["W2", "W3"]})
+
+    def no_references(ids, context=None):
+        raise AssertionError("forward-only snowballing must not fetch references")
+
+    monkeypatch.setattr(snowball.openalex, "get_works", no_references)
+    monkeypatch.setattr(snowball.openalex, "cited_by", lambda wid, limit, context=None: refs(2, "c"))
+    found, stats = snowball.snowball_round([paper(doi="10.1/a")], 1, direction="forward", max_cites=5)
+    assert stats["citations"] == 2 and stats["references"] == 0
+
+
 def test_persistent_openalex_error_disables_it_for_the_round(monkeypatch):
     calls = []
 

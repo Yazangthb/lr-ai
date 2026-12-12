@@ -72,8 +72,7 @@ def snowball_round(frontier: list[Paper], round_no: int, direction: str = "both"
                     wid = work["id"].rstrip("/").rsplit("/", 1)[-1]
                     p.openalex_id = p.openalex_id or wid
                     ids = work.get("referenced_works") or []
-                    papers = openalex.get_works(ids, context=context)
-                    refs = _by_citations(papers) if backward else []
+                    refs = _by_citations(openalex.get_works(ids, context=context)) if backward else []
                     cites = openalex.cited_by(wid, cites_cap, context=context) if forward else []
                     used.append("openalex")
                 oa.ok()

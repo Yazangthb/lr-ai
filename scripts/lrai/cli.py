@@ -7,6 +7,7 @@ import os
 import sys
 
 from . import __version__, filters, report, screening
+from .context import RunContext
 from .errors import LraiError, ValidationError
 from .complete import complete_metadata
 from .config import render_template, taxonomy_names
@@ -116,17 +117,20 @@ def cmd_doctor(args) -> None:
         except ImportError:
             print(f"  ✗ {mod} missing — pip install -r requirements.txt")
             ok = False
+    context = args.run_context = RunContext()  # one context: shared throttling, one rate-limit notice
     checks = {
-        "Semantic Scholar": lambda: s2.search("literature review automation", limit=1),
-        "OpenAlex (lookup)": lambda: openalex.get_work("W2741809807", select="id"),
-        "OpenAlex (search)": lambda: openalex.search("systematic review", limit=1),
-        "arXiv": lambda: arxiv.search("systematic review", limit=1),
+        "Semantic Scholar": lambda: s2.search("literature review automation", limit=1, context=context),
+        "OpenAlex (lookup)": lambda: openalex.get_work("W2741809807", select="id", context=context),
+        "OpenAlex (search)": lambda: openalex.search("systematic review", limit=1, context=context),
+        "arXiv": lambda: arxiv.search("systematic review", limit=1, context=context),
     }
     degraded = False
     for name, fn in checks.items():
         try:
             fn()
             print(f"  ✓ {name} reachable")
+        except LraiError:
+            raise  # cancellation and deadlines must reach the caller
         except Exception as e:  # noqa: BLE001 - diagnostics only
             print(f"  ⚠ {name}: {shorten(str(e), 160)}")
             degraded = True  # not fatal: every step falls back to another source
@@ -594,7 +598,7 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except LraiError as exc:
         print(str(exc), file=sys.stderr)
-        return 2
+        return 1  # same exit code as the former SystemExit(message)
     finally:
         context = getattr(args, "run_context", None)
         if context and context.openalex_rate_limited:
