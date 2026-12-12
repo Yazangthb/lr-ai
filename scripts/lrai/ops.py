@@ -335,18 +335,31 @@ def add_papers(ctx: RunContext, store: RunStore, items: Sequence[str], progress:
 
 
 def _merge_results(stage: str, ctx: RunContext, store: RunStore, results: Sequence[Mapping[str, Any]],
-                   wanted: Optional[Mapping[str, Sequence[str]]]) -> MergeResult:
+                   wanted: Optional[Mapping[str, Sequence[str]]],
+                   batch_results: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None) -> MergeResult:
     ctx.check()
     papers = store.load_papers()
     by_id = screening.index_papers(papers)
     firsts, _ = taxonomy_names(store.config)
     rep: Dict[str, Any] = {"applied": 0, "unknown_ids": [], "problems": []}
-    got = screening.apply_records(papers, stage, list(results), firsts, rep, by_id)
     missing: Dict[str, List[str]] = {}
-    for batch, ids in (wanted or {}).items():
+
+    def _note_missing(batch: str, got: Any) -> None:
+        ids = (wanted or {}).get(batch, ())
         gone = [i for i in ids if i in by_id and by_id[i].id not in got and screening._still_pending(by_id[i], stage)]
         if gone:
             missing[batch] = gone
+
+    got = screening.apply_records(papers, stage, list(results), firsts, rep, by_id)
+    if batch_results is None:
+        for batch in (wanted or {}):
+            _note_missing(batch, got)
+    else:
+        # Batch by batch, as the CLI always did: a batch's missing papers are judged right after that batch.
+        for batch in dict.fromkeys([*(wanted or {}), *batch_results]):
+            ctx.check()
+            _note_missing(batch, screening.apply_records(papers, stage, list(batch_results.get(batch, ())),
+                                                         firsts, rep, by_id))
     store.save_papers(papers)
     live = [p for p in papers if not p.excluded_reason]
     if stage == "screen":
@@ -361,17 +374,19 @@ def _merge_results(stage: str, ctx: RunContext, store: RunStore, results: Sequen
 
 def merge_screen_results(ctx: RunContext, store: RunStore, results: Sequence[Mapping[str, Any]],
                          wanted: Optional[Mapping[str, Sequence[str]]] = None,
-                         progress: Progress = None) -> MergeResult:
+                         progress: Progress = None,
+                         batch_results: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None) -> MergeResult:
     """Merge parsed screening result rows ({"id", "status", ...}); manual edits win. `wanted` maps a batch
     name to the paper ids it expects, to report which are still missing."""
-    return _merge_results("screen", ctx, store, results, wanted)
+    return _merge_results("screen", ctx, store, results, wanted, batch_results)
 
 
 def merge_enrich_results(ctx: RunContext, store: RunStore, results: Sequence[Mapping[str, Any]],
                          wanted: Optional[Mapping[str, Sequence[str]]] = None,
-                         progress: Progress = None) -> MergeResult:
+                         progress: Progress = None,
+                         batch_results: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None) -> MergeResult:
     """Merge parsed enrichment result rows ({"id", "summary", ...}); manual edits win."""
-    return _merge_results("enrich", ctx, store, results, wanted)
+    return _merge_results("enrich", ctx, store, results, wanted, batch_results)
 
 
 def set_manual(ctx: RunContext, store: RunStore, paper_id: str, assignments: Sequence[str],

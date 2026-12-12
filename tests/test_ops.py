@@ -140,6 +140,17 @@ def test_merge_results_and_set_manual(tmp_path):
         ops.set_manual(ctx, store, "missing", ["status=core"])
 
 
+def test_merge_missing_is_judged_per_batch(tmp_path):
+    # Like the CLI before E2.5-2: batch A expects X but only batch B returns it, so A is still reported.
+    ctx = RunContext()
+    store = make_store(tmp_path, "", ctx)
+    x = rec(1, "Alpha citation graph forecasting")
+    store.save_papers([x])
+    res = ops.merge_screen_results(ctx, store, [], {"a.jsonl": [x.id], "b.jsonl": []},
+                                   batch_results={"a.jsonl": [], "b.jsonl": [{"id": x.id, "status": "core"}]})
+    assert res.applied == 1 and res.missing == {"a.jsonl": [x.id]}
+
+
 def test_build_workbook(tmp_path):
     ctx = RunContext()
     store = make_store(tmp_path, "", ctx)

@@ -207,10 +207,10 @@ def cmd_batches(args) -> None:
 def cmd_apply(args) -> None:
     run = _run(args)
     read = screening.read_results(run, args.stage, replay_all=args.all)
-    records = [r for b in read["batches"].values() for r in b["records"]]
     wanted = {name: b["wanted"] for name, b in read["batches"].items()}
+    by_batch = {name: b["records"] for name, b in read["batches"].items()}
     merge = ops.merge_screen_results if args.stage == "screen" else ops.merge_enrich_results
-    res = merge(run.context, run, records, wanted, _progress)
+    res = merge(run.context, run, [], wanted, _progress, batch_results=by_batch)
     screening.save_state(run, args.stage, read["state"])
     print(res.summary + f" ({res.applied} new results from {read['files']} new or changed result files).")
     if res.missing:
