@@ -16,18 +16,21 @@ import os
 
 from . import config as cfgmod
 from . import http
+from . import RunContext
+from .errors import RunNotFoundError
 from .models import Paper, read_jsonl, write_jsonl
 
 
 class Run:
-    def __init__(self, path: str, use_cache: bool = True):
+    def __init__(self, path: str, use_cache: bool = True, context: RunContext | None = None):
         self.path = os.path.abspath(path)
+        self.context = context or RunContext()
         cfg_path = os.path.join(self.path, "config.yaml")
         if not os.path.exists(cfg_path):
-            raise SystemExit(f"No config.yaml in {self.path}. Create a run first: lr.py init \"<topic>\"")
+            raise RunNotFoundError(f"No config.yaml in {self.path}. Create a run first: lr.py init \"<topic>\"")
         self.config = cfgmod.load(cfg_path)
         if use_cache:
-            http.set_cache_dir(os.path.join(self.path, "cache"))
+            http.set_cache_dir(os.path.join(self.path, "cache"), self.context)
 
     def file(self, *parts: str) -> str:
         return os.path.join(self.path, *parts)

@@ -4,7 +4,7 @@ import os
 
 from conftest import paper
 
-from lrai import complete, http, report, resolve, screening
+from lrai import RunContext, complete, http, report, resolve, screening
 from lrai.http import HttpError
 from lrai.models import read_meta, write_jsonl
 from lrai.sources import arxiv
@@ -22,7 +22,7 @@ def feed(total, numbers):
 
 def test_title_lookup_rejects_a_different_paper(monkeypatch):
     wrong = paper("Eine ganz andere Arbeit über Proteine", doi="10.9/wrong", year=1990)
-    monkeypatch.setattr(resolve.s2, "match_title", lambda t: wrong)
+    monkeypatch.setattr(resolve.s2, "match_title", lambda t, context=None: wrong)
     monkeypatch.setattr(resolve.openalex, "search", lambda *a, **k: ([], 0))
     monkeypatch.setattr(resolve.arxiv, "search", lambda *a, **k: ([], 0))
     found, errors = resolve.resolve(["Graph neural networks for citation forecasting"], "seed:known")
@@ -32,7 +32,7 @@ def test_title_lookup_rejects_a_different_paper(monkeypatch):
 
 def test_title_lookup_accepts_near_identical_title(monkeypatch):
     right = paper("Graph Neural Networks for Citation Forecasting.", doi="10.1/right")
-    monkeypatch.setattr(resolve.s2, "match_title", lambda t: right)
+    monkeypatch.setattr(resolve.s2, "match_title", lambda t, context=None: right)
     found, errors = resolve.resolve(["graph neural networks for citation forecasting"], "seed:known")
     assert [p.doi for p in found] == ["10.1/right"] and errors == [] and found[0].found_via == ["seed:known"]
 
@@ -66,7 +66,8 @@ def test_manual_edits_survive_later_apply(make_run):
 
 
 def test_arxiv_short_page_is_retried_and_not_cached(monkeypatch, tmp_path):
-    http.set_cache_dir(str(tmp_path))
+    context = RunContext()
+    http.set_cache_dir(str(tmp_path), context)
     pages = {0: [feed(150, range(100))], 100: [feed(150, []), feed(150, range(100, 150))]}
     calls = []
 
@@ -78,8 +79,8 @@ def test_arxiv_short_page_is_retried_and_not_cached(monkeypatch, tmp_path):
         return text
 
     monkeypatch.setattr(arxiv, "request", fake_request)
-    monkeypatch.setattr(arxiv.time, "sleep", lambda s: None)
-    papers, total = arxiv.search("graph", limit=150)
+    monkeypatch.setattr(arxiv.time, "sleep", lambda s, context=None: None)
+    papers, total = arxiv.search("graph", limit=150, context=context)
     assert total == 150 and len(papers) == 150
     assert calls == [(0, False), (100, False), (100, True)]
 
@@ -87,14 +88,14 @@ def test_arxiv_short_page_is_retried_and_not_cached(monkeypatch, tmp_path):
 def test_complete_marks_only_sources_that_answered(monkeypatch):
     p = paper(doi="10.1/a")  # no abstract, no citation count
 
-    def boom(keys):
+    def boom(keys, context=None):
         raise HttpError(429, "Too Many Requests")
 
     monkeypatch.setattr(complete.s2, "lookup", boom)
-    monkeypatch.setattr(complete.openalex, "lookup_dois", lambda dois: [])
+    monkeypatch.setattr(complete.openalex, "lookup_dois", lambda dois, context=None: [])
     complete.complete_metadata([p])
     assert p.extra["meta_checked"] == ["openalex"]  # Semantic Scholar never answered: retry it next time
-    monkeypatch.setattr(complete.s2, "lookup", lambda keys: [paper(doi="10.1/a", abstract="Found it.",
+    monkeypatch.setattr(complete.s2, "lookup", lambda keys, context=None: [paper(doi="10.1/a", abstract="Found it.",
                                                                   citation_count=3)])
     assert complete.complete_metadata([p]) == 1
     assert p.abstract == "Found it." and p.extra["meta_checked"] == ["openalex", "s2"]

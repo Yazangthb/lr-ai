@@ -7,7 +7,7 @@ import urllib.error
 import pytest
 from conftest import REAL_REQUEST, paper
 
-from lrai import config, dedup, filters, http as lrhttp, layout, resolve, screening
+from lrai import RunContext, config, dedup, filters, http as lrhttp, layout, resolve, screening
 from lrai.config import DEFAULTS
 from lrai.models import Paper, norm_arxiv, read_jsonl, read_meta, write_jsonl
 from lrai.sources import arxiv
@@ -75,13 +75,14 @@ def test_error_messages_never_contain_api_keys_or_emails(fake_net):
 def test_unwritable_cache_does_not_lose_the_response(fake_net, monkeypatch, tmp_path):
     script, _ = fake_net
     script += [b'{"ok": 2}']
-    lrhttp.set_cache_dir(str(tmp_path))
+    context = RunContext()
+    lrhttp.set_cache_dir(str(tmp_path), context)
 
     def locked(*a, **k):
         raise PermissionError("locked by sync client")
 
     monkeypatch.setattr(lrhttp, "replace_file", locked)
-    assert REAL_REQUEST("https://api.example.org/y") == '{"ok": 2}'
+    assert REAL_REQUEST("https://api.example.org/y", context=context) == '{"ok": 2}'
 
 
 def test_merging_keeps_manual_decisions_from_either_record():
@@ -120,7 +121,7 @@ def test_unreadable_arxiv_page_is_retried(monkeypatch):
             '<published>2021-01-01</published><title>T</title><summary>S</summary></entry></feed>')
     pages = ["<html>busy</html>", good]
     monkeypatch.setattr(arxiv, "request", lambda *a, **k: pages.pop(0))
-    monkeypatch.setattr(arxiv.time, "sleep", lambda s: None)
+    monkeypatch.setattr(arxiv.time, "sleep", lambda s, context=None: None)
     papers, total = arxiv.search("graph", limit=5)
     assert total == 1 and papers[0].arxiv_id == "2101.00001"
 

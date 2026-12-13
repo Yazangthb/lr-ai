@@ -186,6 +186,19 @@ python scripts/lr.py filter
 python scripts/lr.py status
 ```
 
+### Install the engine as a Python package
+
+The engine can also be installed as `lrai` from a version tag:
+
+```bash
+pip install "lrai @ git+https://github.com/YAZANGTHB/lr-ai.git@vX.Y.Z"
+```
+
+Replace `vX.Y.Z` with the released version tag.
+
+The package exposes `lrai.__version__`, `lrai.RunContext`, and typed errors from `lrai.errors`. The `lr.py`
+script remains available as the command-line adapter.
+
 Screening and summaries need an LLM: `batches` writes self-describing batch files and `apply` merges JSONL
 results back, so any model, or a person, can fill them in. See
 [`agents/paper-screener.md`](agents/paper-screener.md) for the format.

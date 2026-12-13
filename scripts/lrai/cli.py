@@ -7,6 +7,8 @@ import os
 import sys
 
 from . import __version__, filters, report, screening
+from .context import RunContext
+from .errors import LraiError, ValidationError
 from .complete import complete_metadata
 from .config import render_template, taxonomy_names
 from .dedup import dedup, merge_into
@@ -38,8 +40,10 @@ def _latest_run(root: str = "lr-runs") -> str | None:
 def _run(args) -> Run:
     path = args.run or _latest_run()
     if not path:
-        raise SystemExit("No run found. Create one with: lr.py init \"<topic>\" (or pass --run DIR)")
-    return Run(path, use_cache=not getattr(args, "no_cache", False))
+        raise ValidationError("No run found. Create one with: lr.py init \"<topic>\" (or pass --run DIR)")
+    run = Run(path, use_cache=not getattr(args, "no_cache", False))
+    args.run_context = run.context
+    return run
 
 
 def _seq(run: Run, prefix: str) -> int:
@@ -79,7 +83,7 @@ def _year_bounds(run: Run) -> tuple[int | None, int | None]:
 
 def _finish(run: Run, papers: list[Paper], new: list[Paper], stage: str, summary: str, **data) -> None:
     if new:
-        data["metadata_completed"] = complete_metadata(papers)
+        data["metadata_completed"] = complete_metadata(papers, context=run.context)
     run.save(papers)
     run.log(stage, summary, **data)
 
@@ -113,17 +117,20 @@ def cmd_doctor(args) -> None:
         except ImportError:
             print(f"  ✗ {mod} missing — pip install -r requirements.txt")
             ok = False
+    context = args.run_context = RunContext()  # one context: shared throttling, one rate-limit notice
     checks = {
-        "Semantic Scholar": lambda: s2.search("literature review automation", limit=1),
-        "OpenAlex (lookup)": lambda: openalex.get_work("W2741809807", select="id"),
-        "OpenAlex (search)": lambda: openalex.search("systematic review", limit=1),
-        "arXiv": lambda: arxiv.search("systematic review", limit=1),
+        "Semantic Scholar": lambda: s2.search("literature review automation", limit=1, context=context),
+        "OpenAlex (lookup)": lambda: openalex.get_work("W2741809807", select="id", context=context),
+        "OpenAlex (search)": lambda: openalex.search("systematic review", limit=1, context=context),
+        "arXiv": lambda: arxiv.search("systematic review", limit=1, context=context),
     }
     degraded = False
     for name, fn in checks.items():
         try:
             fn()
             print(f"  ✓ {name} reachable")
+        except LraiError:
+            raise  # cancellation and deadlines must reach the caller
         except Exception as e:  # noqa: BLE001 - diagnostics only
             print(f"  ⚠ {name}: {shorten(str(e), 160)}")
             degraded = True  # not fatal: every step falls back to another source
@@ -151,7 +158,7 @@ def cmd_seed(args) -> None:
     known = [] if adhoc else cfg.get("papers") or []
     tag = "x" if adhoc else "q"
     if not queries and not known:
-        raise SystemExit("config.yaml has no seed.queries or seed.papers (or pass --query).")
+        raise ValidationError("config.yaml has no seed.queries or seed.papers (or pass --query).")
     y0, y1 = _year_bounds(run)
     per_query = args.limit or int(cfg.get("per_query") or 20)
     found, totals, errors = [], {}, []
@@ -159,7 +166,7 @@ def cmd_seed(args) -> None:
         res, failures = [], []
         for name, search in SEED_SOURCES:
             try:
-                res, total = search(q, limit=per_query, year_min=y0, year_max=y1)
+                res, total = search(q, limit=per_query, year_min=y0, year_max=y1, context=run.context)
             except HttpError as e:
                 failures.append(f"{name}: {shorten(str(e), 150)}")
                 info(f"  {tag}{i}: {name} failed, trying the next source")
@@ -174,7 +181,7 @@ def cmd_seed(args) -> None:
             p.found_via = [f"seed:{tag}{i}"]
         found.extend(res)
     if known:
-        resolved, errs = resolve(known, "seed:known")
+        resolved, errs = resolve(known, "seed:known", run.context)
         found.extend(resolved)
         errors.extend(errs)
     run.save_raw(f"seed-{_seq(run, 'seed-'):02d}", found)
@@ -204,11 +211,11 @@ def cmd_search(args) -> None:
     queries = args.query if adhoc else cfg.get("queries") or []
     tag = "x" if adhoc else "q"
     if not queries:
-        raise SystemExit("config.yaml has no search.queries (or pass --query).")
+        raise ValidationError("config.yaml has no search.queries (or pass --query).")
     sources = args.sources.split(",") if args.sources else cfg.get("sources") or []
     unknown = [s for s in sources if s not in SEARCHERS]
     if unknown:
-        raise SystemExit(f"Unknown source(s): {', '.join(unknown)}. Choose from: {', '.join(SEARCHERS)}")
+        raise ValidationError(f"Unknown source(s): {', '.join(unknown)}. Choose from: {', '.join(SEARCHERS)}")
     y0, y1 = _year_bounds(run)
     per_query = args.limit or int(cfg.get("per_query") or 100)
     by_source: dict[str, list[Paper]] = {s: [] for s in sources}
@@ -216,7 +223,7 @@ def cmd_search(args) -> None:
     for qi, q in enumerate(queries, 1):
         for src in sources:
             try:
-                res, total = SEARCHERS[src](q, limit=per_query, year_min=y0, year_max=y1)
+                res, total = SEARCHERS[src](q, limit=per_query, year_min=y0, year_max=y1, context=run.context)
             except HttpError as e:
                 msg = str(e)
                 errors.append(f"{src} {tag}{qi}: {msg}")
@@ -249,7 +256,7 @@ def cmd_snowball(args) -> None:
     cfg = run.config["snowball"]
     papers = run.load()
     if not papers:
-        raise SystemExit("No papers yet. Run seed/search first.")
+        raise ValidationError("No papers yet. Run seed/search first.")
     rounds_done = max((p.round for p in papers), default=0)
     round_no = args.round or rounds_done + 1
     source = args.source or cfg.get("from") or "all"
@@ -261,16 +268,17 @@ def cmd_snowball(args) -> None:
 
     frontier = [p for p in papers if eligible(p)]
     if not frontier:
-        raise SystemExit(f"No papers to snowball from for round {round_no} (from: {source}).")
+        raise ValidationError(f"No papers to snowball from for round {round_no} (from: {source}).")
     if len(frontier) > args.max_frontier and not args.force:
-        raise SystemExit(f"{len(frontier)} papers in the frontier (> {args.max_frontier}). Screen first "
+        raise ValidationError(f"{len(frontier)} papers in the frontier (> {args.max_frontier}). Screen first "
                          f"(snowball.from: included), tighten filters, or re-run with --force.")
     direction = args.direction or cfg.get("direction") or "both"
     backend = args.backend or cfg.get("backend") or "auto"
     max_refs = cfg.get("max_references") if args.max_references is None else args.max_references
     max_cites = cfg.get("max_citations") if args.max_citations is None else args.max_citations
     info(f"Snowballing round {round_no}: {len(frontier)} papers, {direction}, backend {backend}")
-    found, stats = snowball_round(frontier, round_no, direction, backend, max_refs, max_cites)
+    found, stats = snowball_round(frontier, round_no, direction, backend, max_refs, max_cites,
+                                  context=run.context)
     run.save_raw(f"snowball-r{round_no}-{_seq(run, f'snowball-r{round_no}-'):02d}", found)
     papers, added = merge_into(papers, found)
     _finish(run, papers, found, "snowball", f"round {round_no} from {len(frontier)} papers → {len(found)} records "
@@ -289,7 +297,7 @@ def cmd_snowball(args) -> None:
 def cmd_complete(args) -> None:
     run = _run(args)
     papers = run.load()
-    filled = complete_metadata(papers, force=args.all)
+    filled = complete_metadata(papers, force=args.all, context=run.context)
     run.save(papers)
     run.log("complete", f"metadata completed for {filled} papers")
     print(f"Filled missing metadata for {filled} papers.")
@@ -388,7 +396,7 @@ def _matches(p: Paper, key: str, val: str) -> bool:
 
 def cmd_add(args) -> None:
     run = _run(args)
-    found, errors = resolve(args.items, "manual")
+    found, errors = resolve(args.items, "manual", run.context)
     run.save_raw(f"manual-{_seq(run, 'manual-'):02d}", found)
     papers, added = merge_into(run.load(), found)
     run.save(papers)
@@ -410,18 +418,18 @@ def cmd_set(args) -> None:
     by_id = {p.id: p for p in papers}
     p = by_id.get(args.id)
     if p is None:
-        raise SystemExit(f"No paper with id {args.id} (see `show`).")
+        raise ValidationError(f"No paper with id {args.id} (see `show`).")
     manual = set(p.extra.get("manual") or [])
     keys = []
     for assignment in args.assignments:
         key, _, val = assignment.partition("=")
         if key not in EDITABLE:
-            raise SystemExit(f"Cannot set {key!r}. Editable: {', '.join(EDITABLE)}")
+            raise ValidationError(f"Cannot set {key!r}. Editable: {', '.join(EDITABLE)}")
         value = None if val.lower() in ("", "none", "null") else val
         if value is not None and key in CHOICES:
             value = value.lower()
             if value not in CHOICES[key]:
-                raise SystemExit(f"{key} must be one of: {', '.join(CHOICES[key])}")
+                raise ValidationError(f"{key} must be one of: {', '.join(CHOICES[key])}")
         setattr(p, key, value)
         keys.append(key)
     if "status" in keys and "status_reason" not in keys:
@@ -460,7 +468,7 @@ def cmd_export(args) -> None:
     papers, tabs = _tabs(run)
     included = [p for p in papers if p.included]
     if not included:
-        raise SystemExit("No included papers yet (screen first).")
+        raise ValidationError("No included papers yet (screen first).")
     out = args.out or run.file("papers.xlsx")
     write_xlsx(tabs + layout.phase_tabs(papers, run.config, report.stats(run, papers)), out)
     run.log("export", f"{len(included)} papers → {os.path.basename(out)}")
@@ -588,8 +596,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         info("Interrupted. Completed API calls are cached; re-run the command to resume.")
         return 130
+    except LraiError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1  # same exit code as the former SystemExit(message)
     finally:
-        if openalex.rate_limited:
+        context = getattr(args, "run_context", None)
+        if context and context.openalex_rate_limited:
             print("\n" + openalex.rate_limit_notice())
     return 0
 

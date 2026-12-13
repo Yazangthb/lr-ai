@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .layout import COLORS, READING_CHOICES, PRIORITY_CHOICES, Tab
+from .errors import ConfigurationError
 
 
 def write_xlsx(tabs: list[Tab], path: str) -> None:
@@ -13,7 +14,7 @@ def write_xlsx(tabs: list[Tab], path: str) -> None:
         from openpyxl.utils import get_column_letter
         from openpyxl.worksheet.datavalidation import DataValidation
     except ImportError:
-        raise SystemExit("openpyxl is missing: run `pip install -r requirements.txt`") from None
+        raise ConfigurationError("openpyxl is missing: run `pip install -r requirements.txt`") from None
 
     def fill(hex_color: str) -> PatternFill:
         return PatternFill("solid", start_color=hex_color.lstrip("#"), end_color=hex_color.lstrip("#"))

@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 
 from .dedup import similar_titles
+from .context import RunContext
 from .http import HttpError
 from .models import Paper, norm_arxiv, norm_doi, norm_title
 from .sources import arxiv, openalex
@@ -36,14 +37,15 @@ def same_title(a: str, b: str) -> bool:
     return bool(na) and (na == nb or similar_titles(na, nb))
 
 
-def _match_title(title: str) -> tuple[Paper | None, str]:
+def _match_title(title: str, context: RunContext | None = None) -> tuple[Paper | None, str]:
     """-> (paper, "") or (None, why). Tries Semantic Scholar, OpenAlex, then arXiv."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     notes: list[str] = []
     clean = title.replace('"', " ")
     attempts = (
-        ("Semantic Scholar", lambda: [p for p in [s2.match_title(title)] if p]),
-        ("OpenAlex", lambda: openalex.search(f'"{clean}"', limit=5)[0]),
-        ("arXiv", lambda: arxiv.search(f'ti:"{clean}"', limit=5)[0]),
+        ("Semantic Scholar", lambda: [p for p in [s2.match_title(title, context=context)] if p]),
+        ("OpenAlex", lambda: openalex.search(f'"{clean}"', limit=5, context=context)[0]),
+        ("arXiv", lambda: arxiv.search(f'ti:"{clean}"', limit=5, context=context)[0]),
     )
     for name, fetch in attempts:
         try:
@@ -59,8 +61,9 @@ def _match_title(title: str) -> tuple[Paper | None, str]:
     return None, "; ".join(notes) or "no match in any database"
 
 
-def resolve(items: list, tag: str) -> tuple[list[Paper], list[str]]:
+def resolve(items: list, tag: str, context: RunContext | None = None) -> tuple[list[Paper], list[str]]:
     """-> (papers with found_via=[tag], errors). OpenAlex first (free lookups), then Semantic Scholar."""
+    context = context or RunContext()  # one context for the whole call, so rate-limit state is kept
     errors: list[str] = []
     ids = []
     for item in items:
@@ -80,7 +83,8 @@ def resolve(items: list, tag: str) -> tuple[list[Paper], list[str]]:
             wanted[f"10.48550/arxiv.{val.lower()}"] = (kind, val)
     if wanted:
         try:
-            got = {openalex.doi_of(p): p for p in openalex.lookup_dois(list(wanted))}
+            rows = openalex.lookup_dois(list(wanted), context=context)
+            got = {openalex.doi_of(p): p for p in rows}
         except HttpError as e:
             got, oa_error = {}, f" (OpenAlex lookup failed: {shorten(str(e), 80)})"
         for doi, ref in wanted.items():
@@ -93,7 +97,8 @@ def resolve(items: list, tag: str) -> tuple[list[Paper], list[str]]:
     if remaining:
         keys = [{"doi": "DOI:", "arxiv": "ARXIV:", "s2": ""}[k] + v for k, v in remaining]
         try:
-            for key, p in zip(keys, s2.lookup(keys)):
+            rows = s2.lookup(keys, context=context)
+            for key, p in zip(keys, rows):
                 if p is None:
                     errors.append(f"not found: {key}{oa_error}")
                 else:
@@ -103,7 +108,7 @@ def resolve(items: list, tag: str) -> tuple[list[Paper], list[str]]:
 
     for kind, title in ids:
         if kind == "title":
-            p, why = _match_title(title)
+            p, why = _match_title(title, context)
             if p is None:
                 errors.append(f"no confirmed match for title {shorten(title, 70)!r}: {why}")
             else:

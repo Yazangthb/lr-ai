@@ -5,7 +5,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
-from lrai import http  # noqa: E402
+from lrai import RunContext, http  # noqa: E402
 from lrai.config import render_template  # noqa: E402
 from lrai.models import Paper  # noqa: E402
 from lrai.sources import openalex  # noqa: E402
@@ -19,8 +19,7 @@ def no_network(monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError("network access in tests")
     monkeypatch.setattr(http, "request", refuse)
-    monkeypatch.setattr(openalex, "rate_limited", False)
-    http.set_cache_dir(None)
+    # State is held by each RunContext; no module globals need resetting.
 
 
 @pytest.fixture
@@ -32,7 +31,7 @@ def make_run(tmp_path):
         path.mkdir()
         text = render_template(topic, "2026-01-01")
         (path / "config.yaml").write_text(text + "\n" + extra_yaml, encoding="utf-8")
-        return Run(str(path), use_cache=False)
+        return Run(str(path), use_cache=False, context=RunContext())
     return factory
 
 

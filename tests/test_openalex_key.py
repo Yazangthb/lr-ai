@@ -1,7 +1,7 @@
 """The built-in OpenAlex key, and the notice shown when OpenAlex rate-limits us."""
 import pytest
 
-from lrai import cli, http as lrhttp
+from lrai import RunContext, cli, http as lrhttp
 from lrai.http import HttpError
 from lrai.sources import openalex
 
@@ -39,9 +39,10 @@ def rate_limited(monkeypatch, message="Rate limit exceeded — Insufficient budg
 def test_rate_limit_raises_persistent_error_and_explains_once(monkeypatch, capsys):
     monkeypatch.delenv("OPENALEX_API_KEY", raising=False)
     rate_limited(monkeypatch)
+    context = RunContext()
     for _ in range(2):
         with pytest.raises(HttpError) as e:
-            openalex._get("/works", {})
+            openalex._get("/works", {}, context)
         assert e.value.persistent
     err = capsys.readouterr().err
     assert err.count("OPENALEX RATE LIMIT") == 1
@@ -57,9 +58,10 @@ def test_other_errors_are_not_reported_as_rate_limits(monkeypatch):
     def broken(*a, **kw):
         raise HttpError(500, "HTTP 500 for https://api.openalex.org/works: server error")
     monkeypatch.setattr(lrhttp, "request", broken)
+    context = RunContext()
     with pytest.raises(HttpError):
-        openalex._get("/works", {})
-    assert not openalex.rate_limited
+        openalex._get("/works", {}, context)
+    assert not context.openalex_rate_limited
 
 
 def test_cli_ends_with_the_notice_on_stdout(monkeypatch, capsys):
@@ -67,13 +69,14 @@ def test_cli_ends_with_the_notice_on_stdout(monkeypatch, capsys):
 
     def cmd(args):
         try:
-            openalex.search("graphs", limit=1)
+            openalex.search("graphs", limit=1, context=args.run_context)
         except HttpError:
             pass
     parser = cli.build_parser()
     monkeypatch.setattr(cli, "build_parser", lambda: parser)
     args = parser.parse_args(["status"])
     monkeypatch.setattr(parser, "parse_args", lambda argv=None: args)
+    args.run_context = RunContext()
     monkeypatch.setattr(args, "func", cmd)
     assert cli.main([]) == 0
     out = capsys.readouterr().out
