@@ -5,9 +5,8 @@ subclasses on bad input, and returns a frozen result. `progress` receives Progre
 """
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import complete as _complete
 from . import filters, layout, report, screening
@@ -129,7 +128,6 @@ class SetResult:
 
 @dataclass(frozen=True)
 class WorkbookResult:
-    path: str
     included: int
     rows: int
     outline: Tuple[Tuple[str, str], ...]  # (kind, label) of the category rows, kind "group" or "subgroup"
@@ -198,7 +196,7 @@ def seed_search(ctx: RunContext, store: RunStore, queries: Optional[Sequence[str
         found.extend(resolved)
         errors.extend(errs)
     ctx.check()
-    raw_ref = store.save_raw(f"seed-{store.next_raw_seq('seed-'):02d}", found)
+    raw_ref = store.append_raw("seed-", {"": found})[0]
     papers, added = merge_into(store.load_papers(), found)
     completed = _finish(ctx, store, papers, found, "seed", f"{len(qs)} queries + {len(known)} known papers → "
                         f"{len(found)} records, {added} new (total {len(papers)})", records=len(found),
@@ -242,13 +240,8 @@ def database_search(ctx: RunContext, store: RunStore, queries: Optional[Sequence
             totals[f"{src}:{tag}{qi}"] = total
             _emit(progress, "search", f"  {src} {tag}{qi}: kept {len(res)} of "
                   f"{total if total is not None else '?'} matches", qi, len(qs))
-    seq = store.next_raw_seq("search-")
-    found: List[Paper] = []
-    refs: List[str] = []
-    for src, res in by_source.items():
-        if res:
-            refs.append(store.save_raw(f"search-{seq:02d}-{src}", res))
-            found.extend(res)
+    found: List[Paper] = [p for res in by_source.values() for p in res]
+    refs = store.append_raw("search-", {f"-{src}": res for src, res in by_source.items() if res})
     papers, added = merge_into(store.load_papers(), found)
     completed = _finish(ctx, store, papers, found, "search", f"{len(qs)} queries × {len(srcs)} sources → "
                         f"{len(found)} records, {added} new (total {len(papers)})", records=len(found),
@@ -290,7 +283,7 @@ def snowball_round(ctx: RunContext, store: RunStore, round_no: Optional[int] = N
     ctx.check()
     found, stats = _snowball.snowball_round(frontier, rnd, direction, backend, max_refs, max_cites, context=ctx)
     ctx.check()
-    raw_ref = store.save_raw(f"snowball-r{rnd}-{store.next_raw_seq(f'snowball-r{rnd}-'):02d}", found)
+    raw_ref = store.append_raw(f"snowball-r{rnd}-", {"": found})[0]
     papers, added = merge_into(papers, found)
     _finish(ctx, store, papers, found, "snowball", f"round {rnd} from {len(frontier)} papers → {len(found)} "
             f"records ({stats['references']} refs, {stats['citations']} citing), {added} new "
@@ -327,16 +320,16 @@ def add_papers(ctx: RunContext, store: RunStore, items: Sequence[str], progress:
     """Add papers by DOI, arXiv id or exact title; they are never filtered out."""
     ctx.check()
     found, errors = resolve(list(items), "manual", ctx)
-    raw_ref = store.save_raw(f"manual-{store.next_raw_seq('manual-'):02d}", found)
+    raw_ref = store.append_raw("manual-", {"": found})[0]
     papers, added = merge_into(store.load_papers(), found)
     store.save_papers(papers)
     store.log("add", f"{len(found)} papers added manually ({added} new)", errors=errors)
     return AddResult(len(found), added, len(papers), raw_ref, tuple(errors))
 
 
-def _merge_results(stage: str, ctx: RunContext, store: RunStore, results: Sequence[Mapping[str, Any]],
-                   wanted: Optional[Mapping[str, Sequence[str]]],
-                   batch_results: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None) -> MergeResult:
+def _merge_results(stage: str, ctx: RunContext, store: RunStore,
+                   batch_results: Mapping[str, Sequence[Mapping[str, Any]]],
+                   wanted: Optional[Mapping[str, Sequence[str]]]) -> MergeResult:
     ctx.check()
     papers = store.load_papers()
     by_id = screening.index_papers(papers)
@@ -346,20 +339,15 @@ def _merge_results(stage: str, ctx: RunContext, store: RunStore, results: Sequen
 
     def _note_missing(batch: str, got: Any) -> None:
         ids = (wanted or {}).get(batch, ())
-        gone = [i for i in ids if i in by_id and by_id[i].id not in got and screening._still_pending(by_id[i], stage)]
+        gone = [i for i in ids if i in by_id and by_id[i].id not in got and screening.still_pending(by_id[i], stage)]
         if gone:
             missing[batch] = gone
 
-    got = screening.apply_records(papers, stage, list(results), firsts, rep, by_id)
-    if batch_results is None:
-        for batch in (wanted or {}):
-            _note_missing(batch, got)
-    else:
-        # Batch by batch, as the CLI always did: a batch's missing papers are judged right after that batch.
-        for batch in dict.fromkeys([*(wanted or {}), *batch_results]):
-            ctx.check()
-            _note_missing(batch, screening.apply_records(papers, stage, list(batch_results.get(batch, ())),
-                                                         firsts, rep, by_id))
+    # Batch by batch, as the CLI always did: a batch's missing papers are judged right after that batch.
+    for batch in dict.fromkeys([*(wanted or {}), *batch_results]):
+        ctx.check()
+        _note_missing(batch, screening.apply_records(papers, stage, list(batch_results.get(batch, ())),
+                                                     firsts, rep, by_id))
     store.save_papers(papers)
     live = [p for p in papers if not p.excluded_reason]
     if stage == "screen":
@@ -372,21 +360,21 @@ def _merge_results(stage: str, ctx: RunContext, store: RunStore, results: Sequen
     return MergeResult(stage, rep["applied"], summary, tuple(rep["unknown_ids"]), tuple(rep["problems"]), missing)
 
 
-def merge_screen_results(ctx: RunContext, store: RunStore, results: Sequence[Mapping[str, Any]],
+def merge_screen_results(ctx: RunContext, store: RunStore,
+                         batch_results: Mapping[str, Sequence[Mapping[str, Any]]],
                          wanted: Optional[Mapping[str, Sequence[str]]] = None,
-                         progress: Progress = None,
-                         batch_results: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None) -> MergeResult:
-    """Merge parsed screening result rows ({"id", "status", ...}); manual edits win. `wanted` maps a batch
-    name to the paper ids it expects, to report which are still missing."""
-    return _merge_results("screen", ctx, store, results, wanted, batch_results)
+                         progress: Progress = None) -> MergeResult:
+    """Merge parsed screening result rows ({"id", "status", ...}) per batch name; manual edits win. `wanted`
+    maps a batch name to the paper ids it expects, to report which are still missing."""
+    return _merge_results("screen", ctx, store, batch_results, wanted)
 
 
-def merge_enrich_results(ctx: RunContext, store: RunStore, results: Sequence[Mapping[str, Any]],
+def merge_enrich_results(ctx: RunContext, store: RunStore,
+                         batch_results: Mapping[str, Sequence[Mapping[str, Any]]],
                          wanted: Optional[Mapping[str, Sequence[str]]] = None,
-                         progress: Progress = None,
-                         batch_results: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None) -> MergeResult:
-    """Merge parsed enrichment result rows ({"id", "summary", ...}); manual edits win."""
-    return _merge_results("enrich", ctx, store, results, wanted, batch_results)
+                         progress: Progress = None) -> MergeResult:
+    """Merge parsed enrichment result rows ({"id", "summary", ...}) per batch name; manual edits win."""
+    return _merge_results("enrich", ctx, store, batch_results, wanted)
 
 
 def set_manual(ctx: RunContext, store: RunStore, paper_id: str, assignments: Sequence[str],
@@ -418,18 +406,20 @@ def set_manual(ctx: RunContext, store: RunStore, paper_id: str, assignments: Seq
     return SetResult(paper_id, tuple(keys))
 
 
-def build_workbook(ctx: RunContext, store: RunStore, out_path: str, progress: Progress = None) -> WorkbookResult:
-    """Write the styled .xlsx (Papers, Overview, Method, phase tabs) to `out_path`."""
+def build_workbook(ctx: RunContext, store: RunStore, out: BinaryIO, progress: Progress = None,
+                   name: str = "papers.xlsx") -> WorkbookResult:
+    """Write the styled .xlsx (Papers, Overview, Method, phase tabs) to the binary stream `out`;
+    `name` is only how the export is labelled in the run log."""
     from .export_xlsx import write_xlsx
     ctx.check()
     papers = store.load_papers()
-    stats = report.stats(store, papers)
-    tabs = layout.build(papers, store.config, stats)
     included = [p for p in papers if p.included]
     if not included:
         raise ValidationError("No included papers yet (screen first).")
-    write_xlsx(tabs + layout.phase_tabs(papers, store.config, report.stats(store, papers)), out_path)
-    store.log("export", f"{len(included)} papers → {os.path.basename(out_path)}")
+    stats = report.stats(store, papers)
+    tabs = layout.build(papers, store.config, stats)
+    write_xlsx(tabs + layout.phase_tabs(papers, store.config, stats), out)
+    store.log("export", f"{len(included)} papers → {name}")
     outline = tuple((kind, str(row[0])) for row, kind in zip(tabs[0].rows, tabs[0].kinds)
                     if kind in ("group", "subgroup"))
-    return WorkbookResult(out_path, len(included), len(tabs[0].rows) - 1, outline)
+    return WorkbookResult(len(included), len(tabs[0].rows) - 1, outline)

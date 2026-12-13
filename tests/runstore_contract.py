@@ -18,14 +18,24 @@ class RunStoreContract:
         store.save_papers(papers[:1])  # save replaces
         assert [p.id for p in store.load_papers()] == [papers[0].id]
 
-    def test_raw_seq_increments(self, store):
-        assert store.next_raw_seq("seed-") == 1
-        ref = store.save_raw("seed-01", [paper("A raw record about graphs", doi="10.1/r")])
-        assert isinstance(ref, str) and ref
-        assert store.next_raw_seq("seed-") == 2
-        assert store.next_raw_seq("search-") == 1  # prefixes are independent
-        store.save_raw("seed-02", [])
-        assert store.next_raw_seq("seed-") == 3
+    def test_append_raw_allocates_sequence(self, store):
+        first = store.append_raw("seed-", {"": [paper("A raw record about graphs", doi="10.1/r")]})
+        assert len(first) == 1 and isinstance(first[0], str) and first[0]
+        second = store.append_raw("seed-", {"": []})
+        assert second != first
+        other = store.append_raw("search-", {"-a": [paper("Another raw record", doi="10.1/s")], "-b": []})
+        assert len(other) == 2 and len(set(other + first + second)) == 4  # prefixes are independent
+
+    def test_raw_provenance(self, store):
+        assert store.raw_provenance() == {}
+        a = paper("Seeded paper on graphs", doi="10.1/a", found_via=["seed:q1"])
+        b = paper("Searched paper on graphs", doi="10.1/b", found_via=["search:openalex:q1"])
+        c = paper("Added paper on graphs", doi="10.1/c")
+        store.append_raw("seed-", {"": [a]})
+        store.append_raw("seed-", {"": [a]})  # re-running a step does not inflate the sets
+        store.append_raw("search-", {"-openalex": [b]})
+        store.append_raw("manual-", {"": [c]})
+        assert store.raw_provenance() == {"seed": {a.id}, "openalex": {b.id}, "manual": {c.id}}
 
     def test_log_order(self, store):
         assert store.runlog() == []

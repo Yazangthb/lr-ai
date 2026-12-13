@@ -205,7 +205,7 @@ def apply_results(run, stage: str, papers: list[Paper], replay_all: bool = False
               "bad_lines": read["bad_lines"], "state": read["state"]}
     for batch, data in read["batches"].items():
         got = apply_records(papers, stage, data["records"], firsts, report, by_id)
-        missing = [i for i in data["wanted"] if i in by_id and by_id[i].id not in got and _still_pending(by_id[i], stage)]
+        missing = [i for i in data["wanted"] if i in by_id and by_id[i].id not in got and still_pending(by_id[i], stage)]
         if missing:
             report["missing"][batch] = missing
     return report
@@ -219,5 +219,5 @@ def save_state(run, stage: str, state: dict) -> None:
     replace_file(tmp, path)
 
 
-def _still_pending(p: Paper, stage: str) -> bool:
+def still_pending(p: Paper, stage: str) -> bool:
     return p.status is None if stage == "screen" else (p.included and not p.summary)

@@ -26,12 +26,12 @@ def no_network(monkeypatch):
 def make_run(tmp_path):
     """Create a run folder with a config.yaml; `extra_yaml` is appended to the template."""
     def factory(extra_yaml: str = "", topic: str = "citation graph forecasting"):
-        from lrai.run import Run
+        from lrai.store import FileRunStore
         path = tmp_path / "run"
         path.mkdir()
         text = render_template(topic, "2026-01-01")
         (path / "config.yaml").write_text(text + "\n" + extra_yaml, encoding="utf-8")
-        return Run(str(path), use_cache=False, context=RunContext())
+        return FileRunStore(str(path), use_cache=False, context=RunContext())
     return factory
 
 

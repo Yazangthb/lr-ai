@@ -17,7 +17,7 @@ from typing import Sequence
 
 from . import config as cfgmod
 from . import http
-from . import RunContext
+from .context import RunContext
 from .errors import RunNotFoundError
 from .models import Paper, read_jsonl, write_jsonl
 

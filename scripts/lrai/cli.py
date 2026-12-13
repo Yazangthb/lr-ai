@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import io
 import os
 import sys
 
@@ -210,7 +211,7 @@ def cmd_apply(args) -> None:
     wanted = {name: b["wanted"] for name, b in read["batches"].items()}
     by_batch = {name: b["records"] for name, b in read["batches"].items()}
     merge = ops.merge_screen_results if args.stage == "screen" else ops.merge_enrich_results
-    res = merge(run.context, run, [], wanted, _progress, batch_results=by_batch)
+    res = merge(run.context, run, by_batch, wanted, _progress)
     screening.save_state(run, args.stage, read["state"])
     print(res.summary + f" ({res.applied} new results from {read['files']} new or changed result files).")
     if res.missing:
@@ -291,8 +292,12 @@ def sheet_title(run: FileRunStore) -> str:
 
 def cmd_export(args) -> None:
     run = _run(args)
-    res = ops.build_workbook(run.context, run, args.out or run.file("papers.xlsx"), _progress)
-    print(f"Wrote {res.path} ({res.included} papers, {res.rows} rows incl. category rows).")
+    path = args.out or run.file("papers.xlsx")
+    buf = io.BytesIO()  # the file is only written once the workbook is complete
+    res = ops.build_workbook(run.context, run, buf, _progress, os.path.basename(path))
+    with open(path, "wb") as f:
+        f.write(buf.getvalue())
+    print(f"Wrote {path} ({res.included} papers, {res.rows} rows incl. category rows).")
     for kind, label in res.outline:
         print(("  " if kind == "group" else "      ") + label)
     print(f"Google Sheet title: {sheet_title(run)}")

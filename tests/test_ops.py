@@ -1,3 +1,4 @@
+import io
 import json
 import os
 
@@ -121,15 +122,15 @@ def test_merge_results_and_set_manual(tmp_path):
     store = make_store(tmp_path, "", ctx)
     a, b = rec(1, "Alpha citation graph forecasting"), rec(2, "Beta forecasting of networks")
     store.save_papers([a, b])
-    res = ops.merge_screen_results(ctx, store, [{"id": a.id, "status": "core", "reason": "fits"},
-                                                {"id": "nope"}, {"id": b.id, "status": "bogus"}],
+    res = ops.merge_screen_results(ctx, store, {"batch_001.jsonl": [{"id": a.id, "status": "core", "reason": "fits"},
+                                                              {"id": "nope"}, {"id": b.id, "status": "bogus"}]},
                                    {"batch_001.jsonl": [a.id, b.id]})
     assert res.applied == 1 and res.unknown_ids == ("nope",) and len(res.problems) == 1
     assert res.missing == {"batch_001.jsonl": [b.id]} and "1 core" in res.summary
     papers = {p.id: p for p in store.load_papers()}
     assert papers[a.id].status == "core"
     ops.set_manual(ctx, store, a.id, ["status=skim"])
-    enr = ops.merge_enrich_results(ctx, store, [{"id": a.id, "summary": "s", "short_summary": "ss"}])
+    enr = ops.merge_enrich_results(ctx, store, {"b.jsonl": [{"id": a.id, "summary": "s", "short_summary": "ss"}]})
     assert enr.applied == 1 and enr.summary.startswith("enrichment applied")
     assert {p.id: p for p in store.load_papers()}[a.id].status == "skim"
     sres = ops.set_manual(ctx, store, a.id, ["priority=HIGH"])
@@ -146,23 +147,24 @@ def test_merge_missing_is_judged_per_batch(tmp_path):
     store = make_store(tmp_path, "", ctx)
     x = rec(1, "Alpha citation graph forecasting")
     store.save_papers([x])
-    res = ops.merge_screen_results(ctx, store, [], {"a.jsonl": [x.id], "b.jsonl": []},
-                                   batch_results={"a.jsonl": [], "b.jsonl": [{"id": x.id, "status": "core"}]})
+    res = ops.merge_screen_results(ctx, store, {"a.jsonl": [], "b.jsonl": [{"id": x.id, "status": "core"}]},
+                                   {"a.jsonl": [x.id], "b.jsonl": []})
     assert res.applied == 1 and res.missing == {"a.jsonl": [x.id]}
 
 
 def test_build_workbook(tmp_path):
     ctx = RunContext()
     store = make_store(tmp_path, "", ctx)
-    out = str(tmp_path / "out.xlsx")
+    out = io.BytesIO()
     with pytest.raises(ValidationError):
         ops.build_workbook(ctx, store, out)
+    assert out.getvalue() == b""
     p = rec(1, "Alpha citation graph forecasting")
     p.status, p.first_level = "core", "Graphs"
     store.save_papers([p])
     events, cb = collect()
-    res = ops.build_workbook(ctx, store, out, cb)
-    assert os.path.getsize(out) > 0 and res.included == 1 and res.path == out
+    res = ops.build_workbook(ctx, store, out, cb, "out.xlsx")
+    assert out.getvalue()[:2] == b"PK" and res.included == 1
     assert store.runlog()[-1]["summary"] == "1 papers → out.xlsx"
 
 
@@ -177,10 +179,10 @@ def test_cancelled(tmp_path, fakes):
         lambda: ops.complete_metadata(cancelled, store),
         lambda: ops.dedup_and_filter(cancelled, store),
         lambda: ops.add_papers(cancelled, store, ["x"]),
-        lambda: ops.merge_screen_results(cancelled, store, []),
-        lambda: ops.merge_enrich_results(cancelled, store, []),
+        lambda: ops.merge_screen_results(cancelled, store, {}),
+        lambda: ops.merge_enrich_results(cancelled, store, {}),
         lambda: ops.set_manual(cancelled, store, "x", ["status=core"]),
-        lambda: ops.build_workbook(cancelled, store, str(tmp_path / "x.xlsx")),
+        lambda: ops.build_workbook(cancelled, store, io.BytesIO()),
     ]
     for call in calls:
         with pytest.raises(CancelledError):

@@ -14,8 +14,8 @@ def store(tmp_path):
 class TestFileRunStore(RunStoreContract):
     def test_directory_layout(self, store, tmp_path):
         from conftest import paper
-        ref = store.save_raw("search-01-openalex", [paper("Layout check paper", doi="10.1/l")])
-        assert ref == str(tmp_path / "raw" / "search-01-openalex.jsonl")
+        ref = store.append_raw("search-", {"-openalex": [paper("Layout check paper", doi="10.1/l")]})
+        assert ref == [str(tmp_path / "raw" / "search-01-openalex.jsonl")]
         store.log("x", "y")
         assert (tmp_path / "runlog.jsonl").exists() and "· x**" in (tmp_path / "log.md").read_text(encoding="utf-8")
 
