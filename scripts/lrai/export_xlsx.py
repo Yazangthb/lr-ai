@@ -1,11 +1,13 @@
 """Styled .xlsx export (always produced; also the manual-import route into Google Sheets)."""
 from __future__ import annotations
 
+from typing import BinaryIO, Union
+
 from .layout import COLORS, READING_CHOICES, PRIORITY_CHOICES, Tab
 from .errors import ConfigurationError
 
 
-def write_xlsx(tabs: list[Tab], path: str) -> None:
+def write_xlsx(tabs: list[Tab], out: Union[str, BinaryIO]) -> None:
     try:
         from openpyxl import Workbook
         from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -121,4 +123,4 @@ def write_xlsx(tabs: list[Tab], path: str) -> None:
             dv = DataValidation(type="list", formula1='"' + ",".join(READING_CHOICES) + '"', allow_blank=True)
             ws.add_data_validation(dv)
             dv.add(f"{rc}2:{rc}{n}")
-    wb.save(path)
+    wb.save(out)

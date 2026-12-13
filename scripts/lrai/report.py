@@ -1,11 +1,9 @@
 """Counts for the status command, log.md and the Method tab (PRISMA-style flow)."""
 from __future__ import annotations
 
-import glob
-import os
 from collections import Counter
 
-from .models import Paper, read_jsonl
+from .models import Paper
 
 KIND_LABELS = {
     "seed": "Seed search",
@@ -18,19 +16,14 @@ KIND_LABELS = {
 }
 
 
-def identified(run) -> Counter:
+def identified(store) -> Counter:
     """Distinct records returned per provenance kind (seed, openalex, backward, ...), before cross-source
     de-duplication. Re-running a step does not inflate the counts."""
-    seen: dict[str, set] = {}
-    for path in sorted(glob.glob(os.path.join(glob.escape(run.file("raw")), "*.jsonl"))):
-        for p in read_jsonl(path):
-            kinds = p.found_kinds
-            seen.setdefault(kinds[0] if kinds else "manual", set()).add(p.id)
-    return Counter({kind: len(ids) for kind, ids in seen.items()})
+    return Counter({kind: len(ids) for kind, ids in store.raw_provenance().items()})
 
 
-def stats(run, papers: list[Paper]) -> dict:
-    ident = identified(run)
+def stats(store, papers: list[Paper]) -> dict:
+    ident = identified(store)
     total = sum(ident.values())
     live = [p for p in papers if p.excluded_reason is None]
     reasons = Counter(p.excluded_reason for p in papers if p.excluded_reason)

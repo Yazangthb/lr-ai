@@ -3,26 +3,20 @@ from __future__ import annotations
 
 import argparse
 import glob
+import io
 import os
 import sys
 
-from . import __version__, filters, report, screening
+from . import __version__, ops, report, screening
 from .context import RunContext
 from .errors import LraiError, ValidationError
-from .complete import complete_metadata
 from .config import render_template, taxonomy_names
-from .dedup import dedup, merge_into
-from .http import HttpError
-from .models import PRIORITIES, STATUSES, Paper
-from .query import keywords
-from .resolve import resolve
-from .run import Run
-from .snowball import snowball_round
+from .models import Paper
+from .store import FileRunStore
 from .sources import arxiv, openalex
 from .sources import semantic_scholar as s2
 from .util import info, shorten, slugify, today
 
-SEARCHERS = {"openalex": openalex.search, "semantic_scholar": s2.search, "arxiv": arxiv.search}
 GOOGLE_ACCOUNT_VAR = "LR_AI_GOOGLE_ACCOUNT"
 
 
@@ -37,17 +31,13 @@ def _latest_run(root: str = "lr-runs") -> str | None:
     return max(runs, key=os.path.getmtime) if runs else None
 
 
-def _run(args) -> Run:
+def _run(args) -> FileRunStore:
     path = args.run or _latest_run()
     if not path:
         raise ValidationError("No run found. Create one with: lr.py init \"<topic>\" (or pass --run DIR)")
-    run = Run(path, use_cache=not getattr(args, "no_cache", False))
+    run = FileRunStore(path, use_cache=not getattr(args, "no_cache", False))
     args.run_context = run.context
     return run
-
-
-def _seq(run: Run, prefix: str) -> int:
-    return len(glob.glob(os.path.join(glob.escape(run.file("raw")), prefix + "*.jsonl"))) + 1
 
 
 def _field(p: Paper, name: str):
@@ -74,18 +64,6 @@ def _table(papers: list[Paper], fields: list[str], limit: int) -> str:
     if len(papers) > limit:
         lines.append(f"… {len(papers) - limit} more")
     return "\n".join(lines)
-
-
-def _year_bounds(run: Run) -> tuple[int | None, int | None]:
-    f = run.config["filters"]
-    return f.get("year_min"), f.get("year_max")
-
-
-def _finish(run: Run, papers: list[Paper], new: list[Paper], stage: str, summary: str, **data) -> None:
-    if new:
-        data["metadata_completed"] = complete_metadata(papers, context=run.context)
-    run.save(papers)
-    run.log(stage, summary, **data)
 
 
 # ---------------------------------------------------------------- commands
@@ -150,175 +128,64 @@ def cmd_doctor(args) -> None:
         print("Ready.")
 
 
-def cmd_seed(args) -> None:
-    run = _run(args)
-    cfg = run.config["seed"]
-    adhoc = bool(args.query)  # --query runs only the given queries (handy for testing this step alone)
-    queries = args.query if adhoc else cfg.get("queries") or []
-    known = [] if adhoc else cfg.get("papers") or []
-    tag = "x" if adhoc else "q"
-    if not queries and not known:
-        raise ValidationError("config.yaml has no seed.queries or seed.papers (or pass --query).")
-    y0, y1 = _year_bounds(run)
-    per_query = args.limit or int(cfg.get("per_query") or 20)
-    found, totals, errors = [], {}, []
-    for i, q in enumerate(queries, 1):
-        res, failures = [], []
-        for name, search in SEED_SOURCES:
-            try:
-                res, total = search(q, limit=per_query, year_min=y0, year_max=y1, context=run.context)
-            except HttpError as e:
-                failures.append(f"{name}: {shorten(str(e), 150)}")
-                info(f"  {tag}{i}: {name} failed, trying the next source")
-                continue
-            if res:
-                totals[f"{tag}{i}:{name}"] = total
-                info(f"  {tag}{i}: {len(res)} papers from {name} (of {total} matches) — {q}")
-                break
-        if not res:
-            errors.append(f"{tag}{i} returned nothing" + (" (" + "; ".join(failures) + ")" if failures else ""))
-        for p in res:
-            p.found_via = [f"seed:{tag}{i}"]
-        found.extend(res)
-    if known:
-        resolved, errs = resolve(known, "seed:known", run.context)
-        found.extend(resolved)
-        errors.extend(errs)
-    run.save_raw(f"seed-{_seq(run, 'seed-'):02d}", found)
-    papers, added = merge_into(run.load(), found)
-    _finish(run, papers, found, "seed", f"{len(queries)} queries + {len(known)} known papers → {len(found)} "
-            f"records, {added} new (total {len(papers)})", records=len(found), added=added, totals=totals,
-            errors=errors, queries=queries, adhoc=adhoc)
-    print(f"Seed search: {len(found)} records, {added} new, {len(papers)} unique papers in the run.")
+def _progress(event: ops.ProgressEvent) -> None:
+    info(event.message)
+
+
+def _print_errors(errors) -> None:
     for e in errors:
         print(f"  error: {e}")
-    seeds = [p for p in papers if any(v.startswith("seed:") for v in p.found_via)]
+
+
+def cmd_seed(args) -> None:
+    run = _run(args)
+    res = ops.seed_search(run.context, run, args.query, args.limit, _progress)
+    print(f"Seed search: {res.found} records, {res.added} new, {res.total} unique papers in the run.")
+    _print_errors(res.errors)
+    seeds = [p for p in run.load_papers() if any(v.startswith("seed:") for v in p.found_via)]
     print(_table(seeds, ["year", "citations", "title"], args.show))
-
-
-def _arxiv_keywords(query: str, **kw):
-    return arxiv.search(keywords(query), **kw)
-
-
-# Seed search: relevance-ranked engines, first one that answers wins.
-SEED_SOURCES = (("semantic_scholar", s2.search), ("openalex", openalex.search_relevance), ("arxiv", _arxiv_keywords))
 
 
 def cmd_search(args) -> None:
     run = _run(args)
-    cfg = run.config["search"]
-    adhoc = bool(args.query)
-    queries = args.query if adhoc else cfg.get("queries") or []
-    tag = "x" if adhoc else "q"
-    if not queries:
-        raise ValidationError("config.yaml has no search.queries (or pass --query).")
-    sources = args.sources.split(",") if args.sources else cfg.get("sources") or []
-    unknown = [s for s in sources if s not in SEARCHERS]
-    if unknown:
-        raise ValidationError(f"Unknown source(s): {', '.join(unknown)}. Choose from: {', '.join(SEARCHERS)}")
-    y0, y1 = _year_bounds(run)
-    per_query = args.limit or int(cfg.get("per_query") or 100)
-    by_source: dict[str, list[Paper]] = {s: [] for s in sources}
-    totals, errors = {}, []
-    for qi, q in enumerate(queries, 1):
-        for src in sources:
-            try:
-                res, total = SEARCHERS[src](q, limit=per_query, year_min=y0, year_max=y1, context=run.context)
-            except HttpError as e:
-                msg = str(e)
-                errors.append(f"{src} {tag}{qi}: {msg}")
-                info(f"  {src} {tag}{qi} failed: {shorten(msg, 200)}")
-                continue
-            for p in res:
-                p.found_via = [f"search:{src}:{tag}{qi}"]
-            by_source[src].extend(res)
-            totals[f"{src}:{tag}{qi}"] = total
-            info(f"  {src} {tag}{qi}: kept {len(res)} of {total if total is not None else '?'} matches")
-    seq = _seq(run, "search-")
-    found = []
-    for src, res in by_source.items():
-        if res:
-            run.save_raw(f"search-{seq:02d}-{src}", res)
-            found.extend(res)
-    papers, added = merge_into(run.load(), found)
-    _finish(run, papers, found, "search", f"{len(queries)} queries × {len(sources)} sources → {len(found)} records, "
-            f"{added} new (total {len(papers)})", records=len(found), added=added, totals=totals, errors=errors,
-            queries=queries, sources=sources, adhoc=adhoc)
-    print(f"Database search: {len(found)} records, {added} new, {len(papers)} unique papers in the run.")
-    for k, v in totals.items():
+    sources = args.sources.split(",") if args.sources else None
+    res = ops.database_search(run.context, run, args.query, sources, args.limit, _progress)
+    print(f"Database search: {res.found} records, {res.added} new, {res.total} unique papers in the run.")
+    for k, v in res.totals.items():
         print(f"  {k}: {v if v is not None else '?'} matches in the database")
-    for e in errors:
-        print(f"  error: {e}")
+    _print_errors(res.errors)
 
 
 def cmd_snowball(args) -> None:
     run = _run(args)
-    cfg = run.config["snowball"]
-    papers = run.load()
-    if not papers:
-        raise ValidationError("No papers yet. Run seed/search first.")
-    rounds_done = max((p.round for p in papers), default=0)
-    round_no = args.round or rounds_done + 1
-    source = args.source or cfg.get("from") or "all"
-
-    def eligible(p: Paper) -> bool:
-        if p.round != round_no - 1 or p.excluded_reason:
-            return False
-        return p.included if source == "included" else p.status != "exclude"
-
-    frontier = [p for p in papers if eligible(p)]
-    if not frontier:
-        raise ValidationError(f"No papers to snowball from for round {round_no} (from: {source}).")
-    if len(frontier) > args.max_frontier and not args.force:
-        raise ValidationError(f"{len(frontier)} papers in the frontier (> {args.max_frontier}). Screen first "
-                         f"(snowball.from: included), tighten filters, or re-run with --force.")
-    direction = args.direction or cfg.get("direction") or "both"
-    backend = args.backend or cfg.get("backend") or "auto"
-    max_refs = cfg.get("max_references") if args.max_references is None else args.max_references
-    max_cites = cfg.get("max_citations") if args.max_citations is None else args.max_citations
-    info(f"Snowballing round {round_no}: {len(frontier)} papers, {direction}, backend {backend}")
-    found, stats = snowball_round(frontier, round_no, direction, backend, max_refs, max_cites,
-                                  context=run.context)
-    run.save_raw(f"snowball-r{round_no}-{_seq(run, f'snowball-r{round_no}-'):02d}", found)
-    papers, added = merge_into(papers, found)
-    _finish(run, papers, found, "snowball", f"round {round_no} from {len(frontier)} papers → {len(found)} records "
-            f"({stats['references']} refs, {stats['citations']} citing), {added} new (total {len(papers)})",
-            records=len(found), added=added, round=round_no, stats=stats)
-    print(f"Snowball round {round_no}: {stats['references']} references + {stats['citations']} citing papers "
-          f"→ {added} new unique papers (run total {len(papers)}).")
+    res = ops.snowball_round(run.context, run, args.round, args.source, args.direction, args.backend,
+                             args.max_references, args.max_citations, args.max_frontier, args.force, _progress)
+    stats = res.stats
+    print(f"Snowball round {res.round_no}: {stats['references']} references + {stats['citations']} citing papers "
+          f"→ {res.added} new unique papers (run total {res.total}).")
     print(f"  backends: {stats['backend']}; not in any database: {len(stats['unresolved'])}")
     if stats["failed"]:
         print(f"  {len(stats['failed'])} papers hit API errors and may be incomplete. Re-run "
-              f"`snowball --round {round_no}` later to retry them (completed calls are cached, so it is cheap).")
+              f"`snowball --round {res.round_no}` later to retry them (completed calls are cached, so it is cheap).")
     for e in stats["errors"][:3]:
         print(f"  error: {shorten(e, 200)}")
 
 
 def cmd_complete(args) -> None:
     run = _run(args)
-    papers = run.load()
-    filled = complete_metadata(papers, force=args.all, context=run.context)
-    run.save(papers)
-    run.log("complete", f"metadata completed for {filled} papers")
-    print(f"Filled missing metadata for {filled} papers.")
+    res = ops.complete_metadata(run.context, run, args.all, _progress)
+    print(f"Filled missing metadata for {res.filled} papers.")
 
 
 def cmd_filter(args) -> None:
     run = _run(args)
-    before = run.load()
-    papers = dedup(before)  # cheap and idempotent; catches duplicates left by older runs
-    counts = filters.apply(papers, run.config["filters"])
-    kept = sum(1 for p in papers if not p.excluded_reason)
-    run.save(papers)
-    run.log("filter", f"{kept} of {len(papers)} papers pass the filters", excluded=counts,
-            merged_duplicates=len(before) - len(papers))
-    if len(before) > len(papers):
-        print(f"Merged {len(before) - len(papers)} duplicate records.")
-    print(f"Filters: {kept} of {len(papers)} papers pass.")
-    for reason, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+    res = ops.dedup_and_filter(run.context, run, _progress)
+    if res.merged_duplicates:
+        print(f"Merged {res.merged_duplicates} duplicate records.")
+    print(f"Filters: {res.kept} of {res.total} papers pass.")
+    for reason, n in sorted(res.excluded.items(), key=lambda kv: -kv[1]):
         print(f"  excluded {n}: {reason}")
-    todo = len(screening.pending(papers, "screen"))
-    print(f"{todo} papers await screening.")
+    print(f"{res.awaiting_screening} papers await screening.")
 
 
 def cmd_batches(args) -> None:
@@ -340,27 +207,21 @@ def cmd_batches(args) -> None:
 
 def cmd_apply(args) -> None:
     run = _run(args)
-    papers = run.load()
-    rep = screening.apply_results(run, args.stage, papers, replay_all=args.all)
-    run.save(papers)
-    screening.save_state(run, args.stage, rep["state"])
-    live = [p for p in papers if not p.excluded_reason]
-    if args.stage == "screen":
-        counts = {s: sum(1 for p in live if p.status == s) for s in ("core", "skim", "exclude")}
-        summary = f"screening applied: {counts['core']} core, {counts['skim']} skim, {counts['exclude']} excluded"
-    else:
-        done = sum(1 for p in live if p.included and p.summary)
-        summary = f"enrichment applied: {done} of {sum(1 for p in live if p.included)} included papers summarized"
-    run.log(f"apply {args.stage}", summary, applied=rep["applied"], missing=rep["missing"],
-            problems=rep["problems"][:50])
-    print(summary + f" ({rep['applied']} new results from {rep['files']} new or changed result files).")
-    if rep["missing"]:
+    read = screening.read_results(run, args.stage, replay_all=args.all)
+    wanted = {name: b["wanted"] for name, b in read["batches"].items()}
+    by_batch = {name: b["records"] for name, b in read["batches"].items()}
+    merge = ops.merge_screen_results if args.stage == "screen" else ops.merge_enrich_results
+    res = merge(run.context, run, by_batch, wanted, _progress)
+    screening.save_state(run, args.stage, read["state"])
+    print(res.summary + f" ({res.applied} new results from {read['files']} new or changed result files).")
+    if res.missing:
         print("Batches with missing results (re-run these):")
-        for batch, ids in rep["missing"].items():
+        for batch, ids in res.missing.items():
             print(f"  {batch}: {len(ids)} papers")
-    for label in ("unknown_ids", "problems", "bad_lines"):
-        if rep[label]:
-            print(f"{label}: " + "; ".join(map(str, rep[label][:10])) + (" …" if len(rep[label]) > 10 else ""))
+    for label, items in (("unknown_ids", res.unknown_ids), ("problems", res.problems),
+                         ("bad_lines", read["bad_lines"])):
+        if items:
+            print(f"{label}: " + "; ".join(map(str, items[:10])) + (" …" if len(items) > 10 else ""))
 
 
 def cmd_show(args) -> None:
@@ -396,48 +257,16 @@ def _matches(p: Paper, key: str, val: str) -> bool:
 
 def cmd_add(args) -> None:
     run = _run(args)
-    found, errors = resolve(args.items, "manual", run.context)
-    run.save_raw(f"manual-{_seq(run, 'manual-'):02d}", found)
-    papers, added = merge_into(run.load(), found)
-    run.save(papers)
-    run.log("add", f"{len(found)} papers added manually ({added} new)", errors=errors)
-    print(f"Added {len(found)} papers ({added} new).")
-    for e in errors:
+    res = ops.add_papers(run.context, run, args.items, _progress)
+    print(f"Added {res.found} papers ({res.added} new).")
+    for e in res.errors:
         print(f"  {e}")
 
 
-EDITABLE = ("status", "status_reason", "priority", "first_level", "second_level", "summary", "short_summary",
-            "rq_relation", "code")
-CHOICES = {"status": STATUSES, "priority": PRIORITIES}
-
-
 def cmd_set(args) -> None:
-    """Manual edits win: fields set here are recorded in extra["manual"] and never overwritten by `apply`."""
     run = _run(args)
-    papers = run.load()
-    by_id = {p.id: p for p in papers}
-    p = by_id.get(args.id)
-    if p is None:
-        raise ValidationError(f"No paper with id {args.id} (see `show`).")
-    manual = set(p.extra.get("manual") or [])
-    keys = []
-    for assignment in args.assignments:
-        key, _, val = assignment.partition("=")
-        if key not in EDITABLE:
-            raise ValidationError(f"Cannot set {key!r}. Editable: {', '.join(EDITABLE)}")
-        value = None if val.lower() in ("", "none", "null") else val
-        if value is not None and key in CHOICES:
-            value = value.lower()
-            if value not in CHOICES[key]:
-                raise ValidationError(f"{key} must be one of: {', '.join(CHOICES[key])}")
-        setattr(p, key, value)
-        keys.append(key)
-    if "status" in keys and "status_reason" not in keys:
-        p.status_reason = "set manually"
-    p.extra["manual"] = sorted(manual | set(keys))
-    run.save(papers)
-    run.log("set", f"{args.id}: {', '.join(args.assignments)}")
-    print(f"Updated {args.id}.")
+    res = ops.set_manual(run.context, run, args.id, args.assignments, _progress)
+    print(f"Updated {res.paper_id}.")
 
 
 def cmd_status(args) -> None:
@@ -451,31 +280,26 @@ def cmd_status(args) -> None:
     print("Next: " + report.next_step(s, run.config))
 
 
-def _tabs(run: Run):
+def _tabs(run: FileRunStore):
     from . import layout
     papers = run.load()
     return papers, layout.build(papers, run.config, report.stats(run, papers))
 
 
-def sheet_title(run: Run) -> str:
+def sheet_title(run: FileRunStore) -> str:
     return (run.config.get("export") or {}).get("title") or f"LR — {run.config.get('topic') or 'review'}"
 
 
 def cmd_export(args) -> None:
-    from . import layout
-    from .export_xlsx import write_xlsx
     run = _run(args)
-    papers, tabs = _tabs(run)
-    included = [p for p in papers if p.included]
-    if not included:
-        raise ValidationError("No included papers yet (screen first).")
-    out = args.out or run.file("papers.xlsx")
-    write_xlsx(tabs + layout.phase_tabs(papers, run.config, report.stats(run, papers)), out)
-    run.log("export", f"{len(included)} papers → {os.path.basename(out)}")
-    print(f"Wrote {out} ({len(included)} papers, {len(tabs[0].rows) - 1} rows incl. category rows).")
-    for row, kind in zip(tabs[0].rows, tabs[0].kinds):
-        if kind in ("group", "subgroup"):
-            print(("  " if kind == "group" else "      ") + str(row[0]))
+    path = args.out or run.file("papers.xlsx")
+    buf = io.BytesIO()  # the file is only written once the workbook is complete
+    res = ops.build_workbook(run.context, run, buf, _progress, os.path.basename(path))
+    with open(path, "wb") as f:
+        f.write(buf.getvalue())
+    print(f"Wrote {path} ({res.included} papers, {res.rows} rows incl. category rows).")
+    for kind, label in res.outline:
+        print(("  " if kind == "group" else "      ") + label)
     print(f"Google Sheet title: {sheet_title(run)}")
     account = google_account()
     if account:

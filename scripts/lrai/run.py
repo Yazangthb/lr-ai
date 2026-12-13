@@ -13,10 +13,11 @@ from __future__ import annotations
 import datetime
 import json
 import os
+from typing import Sequence
 
 from . import config as cfgmod
 from . import http
-from . import RunContext
+from .context import RunContext
 from .errors import RunNotFoundError
 from .models import Paper, read_jsonl, write_jsonl
 
@@ -45,7 +46,7 @@ class Run:
     def save(self, papers: list[Paper]) -> None:
         write_jsonl(self.papers_path, papers)
 
-    def save_raw(self, name: str, papers: list[Paper]) -> str:
+    def save_raw(self, name: str, papers: Sequence[Paper]) -> str:
         path = self.file("raw", name + ".jsonl")
         write_jsonl(path, papers)
         return path
